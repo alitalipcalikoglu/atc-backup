@@ -19,7 +19,11 @@ module.exports = {
       max_memory_restart: '300M',
       wait_ready: true,         // process.send('ready') after listen()
       listen_timeout: 10000,
-      kill_timeout: 35000,      // SIGTERM: the scheduler stops, a running backup finishes, HTTP drains; internal force-exit at 30 s
+      // SIGTERM: the scheduler stops, the running backup stops at its next step, HTTP drains, publisher and audit drain, close.
+      // Must exceed the service's own force-exit (Config.forceExitMs = 10 000 copy step + MEDIA_TIMEOUT_MS (0 without media)
+      // + WEBHOOK_OUT_TIMEOUT_MS (5000 when events are off) + AUDIT_DRAIN_MS + 5000 margin = 10 000 + 120 000 + 5 000 + 5 000
+      // + 5 000 = 145 000 ms with media on and the default .env, 25 000 without media); raise it when you raise those.
+      kill_timeout: 150000,
       merge_logs: true,
       env: { NODE_ENV: 'production' },
     },

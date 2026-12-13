@@ -26,9 +26,16 @@ the schedule and whether media upload and live restores are enabled. A failure a
 credentials).
 
 ## Graceful shutdown
-`SIGTERM`: the scheduler stops, HTTP drains, the backup or restore in progress finishes, audit flush,
-database closes. Force exit 30 s; PM2 `kill_timeout` 35 s. A backup cut off by a crash is marked
-`failed` (`interrupted by a restart`) on the next start and its partial file is removed.
+`SIGTERM`: the scheduler stops and `stopping` fires, HTTP drains, the backup or restore in progress
+stops at its next copy step (`PAGES_PER_STEP` pages) and a media upload in progress is aborted,
+`publisher.close(publisherCloseMs)` drains the webhook-out events for at most one delivery timeout,
+`audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered audit events with backoff until the buffer is empty or the budget is spent) → `audit.close()` (one last request per pending batch, no backoff; what still fails is lost and logged once), database closes. The force-exit budget is derived, not fixed: `Config.forceExitMs` = 10 000 (one
+copy step) + `MEDIA_TIMEOUT_MS` (120 000 with media on, 0 without) + `WEBHOOK_OUT_TIMEOUT_MS` (5 000, also
+the bound when events are off) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin = 145 000 ms with media on and
+25 000 ms without; PM2 `kill_timeout` is 150 s and must stay above the media-on figure
+(`test/shutdown.test.js` checks both). An unhandled rejection runs the same steps and exits 1. A backup
+cut off by a crash is marked `failed` (`interrupted by a restart`) on the next start and its partial
+file is removed.
 
 ## Resource limits
 One backup or restore at a time. `PAGES_PER_STEP` 100 000 pages per backup step, `BODY_LIMIT`

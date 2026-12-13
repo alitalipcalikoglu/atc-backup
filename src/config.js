@@ -23,6 +23,7 @@ export class Config {
     this.trustProxy = v.trustProxy;
     this.tls = v.tls;
     this.audit = v.audit;
+    this.auditDrainMs = v.auditDrainMs;
     this.bodyLimit = v.bodyLimit;
     this.dbPath = v.dbPath;
     this.dbBackupDir = v.dbBackupDir;
@@ -39,6 +40,24 @@ export class Config {
     this.drillIntervalHours = v.drillIntervalHours;
     Object.freeze(this);
   }
+
+  /** Bound on one copy step of `PAGES_PER_STEP` pages: the backup or restore in progress stops between steps once `stopping` fires. */
+  static COPY_STEP_MS = 10_000;
+  /** Room for the close calls (server, database) after the drains. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
+  /** How long the event publisher may keep delivering at shutdown when no webhook-out target sets its own timeout. */
+  static PUBLISHER_CLOSE_MS = 5_000;
+
+  /** Bound on the event publisher's drain at shutdown: one delivery timeout. */
+  get publisherCloseMs() { return this.webhookOut?.timeoutMs ?? Config.PUBLISHER_CLOSE_MS; }
+
+  /**
+   * Force-exit budget of a graceful shutdown: the copy step in progress, the media upload in progress
+   * (`MEDIA_TIMEOUT_MS`, aborted by `stopping` but waited for up to its timeout), the event publisher's
+   * drain, the audit drain budget and a margin for the close calls. PM2's `kill_timeout` in
+   * `ecosystem.config.cjs` must exceed it with media on.
+   */
+  get forceExitMs() { return Config.COPY_STEP_MS + (this.media?.timeoutMs ?? 0) + this.publisherCloseMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   /** @param {NodeJS.ProcessEnv} [env] @returns {Config} */
   static fromEnv(env = process.env) {
@@ -68,6 +87,7 @@ export class Config {
       trustProxy: r.boolean('TRUST_PROXY', false),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       bodyLimit: r.integer('BODY_LIMIT', 16_384, { min: 1_024 }),
       dbPath,
       dbBackupDir: r.optional('DB_BACKUP_DIR') || undefined,
