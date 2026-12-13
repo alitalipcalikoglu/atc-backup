@@ -7,10 +7,12 @@ Scenario-driven walkthroughs of every feature. Requests to `/v1/*` need `Authori
 | [Sources and schedule](sources-and-schedule.md) | Configuring sources, the interval, what a source listing says |
 | [Running backups](running-backups.md) | Backing up on demand, failures, `BUSY`, browsing and paging |
 | [Retention](retention.md) | Count and age limits, safety backups, deleting by hand |
-| [Download and verify](download-and-verify.md) | Downloading with the checksum, re-checking a stored backup |
-| [Restore](restore.md) | Restoring to a file, overwrite, the guarded live restore |
+| [Download and verify](download-and-verify.md) | Downloading with the checksum, resuming with `Range`, re-checking a stored backup |
+| [Restore](restore.md) | Restoring to a file, overwrite, the guarded live restore (`OWNER_RUNNING`, `force`), restoring the atc-media copy |
 | [Trees, encryption and restore drills](trees-encryption-drills.md) | Backing up directories and key files, encrypting at rest, proving that a backup restores |
-| [Off-host copies in atc-media](media-copies.md) | Uploading each backup to atc-media, failures |
+| [Off-host copies in atc-media](media-copies.md) | Uploading each backup to atc-media, retries with backoff, copy on demand, reconcile |
+| [Key rotation](key-rotation.md) | `BACKUP_KEYS`, `BACKUP_ACTIVE_KEY`, re-encrypting old backups with `POST /v1/rekey` |
+| [WAL shipping](wal-shipping.md) | Shipping database WAL segments to a standby directory, listing them |
 | [Warm standby](standby.md) | Pulling verified snapshots to a second host, promoting it |
 | [API keys, roles and scopes](keys-and-roles.md) | read, admin; keys scoped to sources |
 | [Operations](operations.md) | Health, readiness, metrics, stats, PM2, Docker |

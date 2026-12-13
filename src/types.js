@@ -17,6 +17,15 @@
  * @property {string} id     Stable name, usually the owning service id (`atc-auth`).
  * @property {string} path   Absolute path of the live SQLite file, or of the file or directory of a tree source.
  * @property {'sqlite'|'tree'} kind  `sqlite`: online backup of a database. `tree`: a file or directory packed into a `.tar.gz`.
+ * @property {string|null} ownerUrl  Base URL of the owning service (`BACKUP_OWNER_URLS`); a live restore asks its `/health` first.
+ */
+
+/**
+ * @typedef {object} WalShip
+ * @property {string} dir          Segments go to `<dir>/<source>/<seq>.wal`, with `manifest.json` beside them.
+ * @property {readonly string[]} sources    Database sources whose WAL is shipped.
+ * @property {number} intervalSec  Seconds between shipping rounds.
+ * @property {number} keep         Newest segments kept per source.
  */
 
 /**
@@ -56,8 +65,11 @@
  * @property {{ url: string, apiKey: string, timeoutMs: number }|null} webhookOut  atc-webhook-out target for operational events (null = off).
  * @property {Schedule} schedule
  * @property {boolean} allowLiveRestore
- * @property {string|null} encryptionKey  64 hex characters; backups are encrypted at rest when set.
+ * @property {Record<string, string>} encryptionKeys  Key id -> 64 hex characters (`BACKUP_KEYS`, `BACKUP_ENCRYPTION_KEY` as `default`).
+ * @property {string|null} activeKeyId  Key new backups are encrypted with; null = stored unencrypted.
  * @property {number} drillIntervalHours  Hours between automatic restore drills of the newest backup per source; 0 = off.
+ * @property {number} copyRetryMax  Retries of a failed copy to atc-media after the first attempt (`COPY_RETRY_MAX`).
+ * @property {WalShip|null} walShip  WAL shipping for a standby; null = off.
  */
 
 /** @typedef {'running'|'ok'|'failed'} BackupStatus */
@@ -86,6 +98,10 @@
  * @property {number|null} verify_ok
  * @property {string|null} media_id
  * @property {string|null} media_error
+ * @property {'pending'|'stored'|'failed'|null} copy_status  Copy to atc-media; null when none was ever attempted.
+ * @property {number} copy_attempts      Upload attempts made for the current copy.
+ * @property {number|null} copy_next_at  When the retry worker tries a pending copy again.
+ * @property {string|null} key_id        Encryption key id of an encrypted file.
  */
 
 /** @typedef {import('fastify').FastifyBaseLogger} Logger */

@@ -5,6 +5,7 @@ import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Database } from './db.js';
 import { EventPublisher } from './events/event-publisher.js';
 import { BackupService } from './domain/backup-service.js';
+import { WalShipper } from './domain/wal-shipper.js';
 import { BackupApi } from './http/backup-api.js';
 import { MediaClient } from './net/media-client.js';
 import { BackupStore } from './store/backup-store.js';
@@ -20,6 +21,7 @@ export class Application {
     this.db = new Database(config.dbPath, { backupDir: config.dbBackupDir });
     this.store = new BackupStore(this.db);
     this.service = new BackupService({ config, store: this.store, media: config.media ? new MediaClient(config.media) : null, publisher: this.publisher });
+    this.walShipper = config.walShip ? new WalShipper({ walShip: config.walShip, sources: config.sources, service: this.service }) : null;
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;
     /** @type {NodeJS.Timeout|null} */
@@ -43,9 +45,10 @@ export class Application {
 
   async start() {
     const { config } = this;
-    const app = await new BackupApi({ config, audit: this.audit, service: this.service, db: this.db, version: this.version }).build();
+    const app = await new BackupApi({ config, audit: this.audit, service: this.service, db: this.db, version: this.version, walShipper: this.walShipper }).build();
     this.app = app;
     this.service.logger = app.log;
+    if (this.walShipper) this.walShipper.logger = app.log;
     await this.service.recover();
     let ticking = false;
     const tick = () => {
@@ -60,6 +63,7 @@ export class Application {
       steps: [
         () => { if (this.timer) clearInterval(this.timer); this.service.stopping.abort(); },
         () => this.app?.close(),
+        () => this.walShipper?.stop(),
         () => this.service.idle(),
         () => this.publisher.close(config.publisherCloseMs),
         async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost'); },
@@ -78,5 +82,6 @@ export class Application {
     this.timer = setInterval(tick, config.schedule.tickMs);
     this.timer.unref();
     setImmediate(tick);
+    await this.walShipper?.start();
   }
 }

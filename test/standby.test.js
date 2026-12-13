@@ -74,5 +74,10 @@ test('standby: decrypts an encrypted snapshot with BACKUP_ENCRYPTION_KEY and che
     const copy = new DatabaseSync(target, { readOnly: true });
     assert.equal(/** @type {any} */ (copy.prepare('SELECT v FROM t').get()).v, 'sealed');
     copy.close();
+    // After a key rotation the snapshot names its key; the standby picks it from BACKUP_KEYS.
+    const rotated = { ...backup, id: 'bk_mv8abcde0123456789abcde0', keyId: 'k2' };
+    await assert.rejects(new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), encryptionKey: 'cd'.repeat(32), fetchImpl: primary(enc, rotated).fetchImpl }).pull('atc-auth', target), /key "k2"/);
+    const r = await new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), encryptionKey: 'cd'.repeat(32), keys: { k2: KEY }, fetchImpl: primary(enc, rotated).fetchImpl }).pull('atc-auth', target);
+    assert.equal(r.status, 'updated');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

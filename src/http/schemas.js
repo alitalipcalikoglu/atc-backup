@@ -21,6 +21,15 @@ export class Schemas {
       overwrite: { type: 'boolean' },
       live: { type: 'boolean' },
       confirm: { type: 'string', maxLength: 64 },
+      force: { type: 'boolean' },
+      from: { type: 'string', enum: ['local', 'media'] },
+    },
+  };
+  static walQuery = {
+    type: 'object', additionalProperties: false,
+    properties: {
+      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
+      cursor: { type: 'string', maxLength: 512 },
     },
   };
 }

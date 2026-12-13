@@ -19,7 +19,9 @@ module.exports = {
       max_memory_restart: '300M',
       wait_ready: true,         // process.send('ready') after listen()
       listen_timeout: 10000,
-      // SIGTERM: the scheduler stops, the running backup stops at its next step, HTTP drains, publisher and audit drain, close.
+      // SIGTERM: the scheduler stops, the running backup, restore or re-encryption stops at its next step or chunk, the WAL
+      // shipper stops, HTTP drains, publisher and audit drain, close. Restores from media, rekey and WAL shipping (v1.41)
+      // are interruptible and share the MEDIA_TIMEOUT_MS term, so the budget below is unchanged.
       // Must exceed the service's own force-exit (Config.forceExitMs = 10 000 copy step + MEDIA_TIMEOUT_MS (0 without media)
       // + WEBHOOK_OUT_TIMEOUT_MS (5000 when events are off) + AUDIT_DRAIN_MS + 5000 margin = 10 000 + 120 000 + 5 000 + 5 000
       // + 5 000 = 145 000 ms with media on and the default .env, 25 000 without media); raise it when you raise those.

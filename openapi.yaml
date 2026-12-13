@@ -8,7 +8,10 @@ info:
     checked with `PRAGMA integrity_check` and recorded with its SHA-256. Retention keeps the newest
     `RETENTION_COUNT` backups per source and drops those older than `RETENTION_DAYS` (the newest is
     always kept). Restores write to a new file in `RESTORE_DIR`; replacing a live database needs
-    `ALLOW_LIVE_RESTORE=true`, `confirm` set to the source id, and takes a safety backup first.
+    `ALLOW_LIVE_RESTORE=true`, `confirm` set to the source id, an owner that is not running (or
+    `force`), and takes a safety backup first. Copies in atc-media are retried with backoff,
+    reconciled on demand and can be restored from; encryption keys rotate (`POST /v1/rekey`);
+    downloads resume with `Range`; database WALs can be shipped to a standby directory.
 
 
     Auth: `Authorization: Bearer <api-key>` on every `/v1/*` and `/metrics` route. Roles: `read`
@@ -124,6 +127,40 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /v1/sources/{id}/wal:
+    parameters: [{ $ref: "#/components/parameters/SourceParam" }]
+    get:
+      operationId: atc-backup.sources.wal
+      summary: Shipped WAL segments of a source, newest first
+      description: >
+        Needs `WAL_SHIP_DIR` (and the source in `WAL_SHIP_SOURCES` when that is set). Each segment is a
+        whole-frame copy of the source's `-wal` file taken after `PRAGMA wal_checkpoint(PASSIVE)`, stored as
+        `WAL_SHIP_DIR/<source>/<seq>.wal` with `manifest.json` beside it; the newest `WAL_SHIP_KEEP` are kept.
+        Not point-in-time recovery: nothing replays the segments.
+      tags: [sources]
+      parameters:
+        - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 512 }, description: "`nextCursor` of the previous page." }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor, lastShippedAt, lastCheckedAt, lastError]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/WalSegment" } }
+                  nextCursor: { type: [string, "null"] }
+                  lastShippedAt: { type: [string, "null"], format: date-time }
+                  lastCheckedAt: { type: [string, "null"], format: date-time }
+                  lastError: { type: [string, "null"], description: Why the last round failed for this source, or null. }
+        "400": { description: "`VALIDATION_FAILED` or `INVALID_CURSOR`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: "`INVALID_STATE`: WAL shipping is not enabled for this source.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+
   /v1/sources/{id}/backups:
     parameters: [{ $ref: "#/components/parameters/SourceParam" }]
     post:
@@ -188,15 +225,37 @@ paths:
     get:
       operationId: atc-backup.backups.download
       summary: Download the backup file (admin)
-      description: A complete SQLite database. `X-Checksum-SHA256` carries the recorded checksum; compare it after the download.
+      description: >
+        The stored file (a database, a tar.gz, or an encrypted `.enc`). `X-Checksum-SHA256` carries the recorded
+        checksum of the whole file; compare it after the download. One `Range: bytes=` range is honoured
+        (`start-end`, `start-`, `-suffix`) so an interrupted download resumes; several ranges or another unit
+        get the whole file.
       tags: [backups]
+      parameters:
+        - { name: Range, in: header, required: false, schema: { type: string, example: "bytes=1048576-" } }
       responses:
         "200":
           description: The file, as an attachment.
           headers:
             x-checksum-sha256: { schema: { type: string } }
+            accept-ranges: { schema: { type: string, enum: [bytes] } }
           content:
             application/vnd.sqlite3: { schema: { type: string, format: binary } }
+            application/gzip: { schema: { type: string, format: binary } }
+            application/vnd.atc-backup: { schema: { type: string, format: binary } }
+        "206":
+          description: The requested range.
+          headers:
+            content-range: { schema: { type: string, example: "bytes 0-1023/4096" } }
+            accept-ranges: { schema: { type: string, enum: [bytes] } }
+            x-checksum-sha256: { schema: { type: string }, description: Checksum of the whole file. }
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+        "416":
+          description: "`RANGE_NOT_SATISFIABLE`: the range starts past the end; `Content-Range: bytes */<size>`."
+          headers:
+            content-range: { schema: { type: string, example: "bytes */4096" } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -267,7 +326,12 @@ paths:
         `overwrite: true`). With `live: true` the source's live database is replaced: needs
         `ALLOW_LIVE_RESTORE=true` and `confirm` equal to the source id, takes a `pre-restore` safety
         backup of the current file and removes its stale `-wal`/`-shm` files. Stop the owning
-        service before a live restore and start it afterwards.
+        service before a live restore and start it afterwards: while its `/health`
+        (`BACKUP_OWNER_URLS`) answers, or another connection holds the database write lock (a
+        `BEGIN IMMEDIATE` probe that never keeps the lock), the restore is `409 OWNER_RUNNING` unless
+        `force: true`. `from: media` restores the atc-media copy instead of the local file: it is
+        downloaded to a temporary file, checked against the recorded size and SHA-256 and written out
+        the same way (`404 COPY_NOT_FOUND` when there is no stored copy).
       tags: [backups]
       requestBody:
         required: true
@@ -281,6 +345,8 @@ paths:
                 overwrite: { type: boolean }
                 live: { type: boolean }
                 confirm: { type: string, maxLength: 64 }
+                force: { type: boolean, description: "Live restores only: skip the running-owner check." }
+                from: { type: string, enum: [local, media], description: "`local` (default) or the atc-media copy." }
       responses:
         "200":
           description: Written.
@@ -288,19 +354,103 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [backup, live, target, size, sha256, safetyBackupId]
+                required: [backup, live, target, size, sha256, safetyBackupId, from]
                 properties:
                   backup: { $ref: "#/components/schemas/Backup" }
                   live: { type: boolean }
                   target: { type: string, description: The file name in RESTORE_DIR, or the source id for a live restore. }
-                  size: { type: integer }
+                  size: { type: integer, description: Bytes of the restored database file, or of the plain archive for a tree. }
                   sha256: { type: string }
                   safetyBackupId: { type: [string, "null"] }
-        "400": { $ref: "#/components/responses/BadRequest" }
+                  from: { type: string, enum: [local, media] }
+        "400": { description: "`VALIDATION_FAILED`, `INVALID_ARGUMENT` or `KEY_UNKNOWN` (the backup's key id is not configured).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { description: "`FORBIDDEN` or `LIVE_RESTORE_DISABLED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404": { description: "`BACKUP_NOT_FOUND` or `COPY_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/MediaError" }
+        "503": { $ref: "#/components/responses/ShuttingDown" }
+
+  /v1/backups/{id}/copy:
+    parameters: [{ $ref: "#/components/parameters/BackupParam" }]
+    post:
+      operationId: atc-backup.backups.copy
+      summary: Copy a backup to atc-media now (admin)
+      description: >
+        Uploads a backup whose copy is `pending` or `failed` (or was never made) right away, with a fresh retry
+        budget; the answer carries the new `copy` state (a failed upload stays `pending` with its `lastError`).
+        Failed copies are otherwise retried by a worker with doubling delays (60 s up to 1 h) until
+        `COPY_RETRY_MAX` retries have failed.
+      tags: [backups]
+      responses:
+        "200": { $ref: "#/components/responses/OneBackup" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: "`INVALID_STATE`: media is off, the backup is not `ok`, or its copy is already stored.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "503": { $ref: "#/components/responses/ShuttingDown" }
+
+  /v1/reconcile:
+    post:
+      operationId: atc-backup.copies.reconcile
+      summary: Compare the records with atc-media (admin, unscoped key)
+      description: >
+        Lists every file of this service's atc-media key. A stored copy atc-media no longer has (or has with
+        another size) and a copy that gave up are queued again; files no record names are reported as
+        orphans. Nothing is deleted on either side. Id lists are cut at 100; the counts are complete.
+      tags: [backups]
+      responses:
+        "200":
+          description: Result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checked, mediaFiles, stored, requeued, requeuedIds, orphans, orphanFiles]
+                properties:
+                  checked: { type: integer, description: Successful backups compared. }
+                  mediaFiles: { type: integer }
+                  stored: { type: integer, description: Backups whose copy is present. }
+                  requeued: { type: integer }
+                  requeuedIds: { type: array, items: { $ref: "#/components/schemas/BackupId" } }
+                  orphans: { type: integer }
+                  orphanFiles: { type: array, items: { type: object, required: [id, name, size], properties: { id: { type: string }, name: { type: string }, size: { type: integer } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: "`FORBIDDEN`: role, or a source-scoped key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "`INVALID_STATE`: media is off.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "502": { $ref: "#/components/responses/MediaError" }
+        "503": { $ref: "#/components/responses/ShuttingDown" }
+
+  /v1/rekey:
+    post:
+      operationId: atc-backup.keys.rekey
+      summary: Re-encrypt every backup with the active key (admin, unscoped key)
+      description: >
+        Every successful encrypted backup written with a key other than `BACKUP_ACTIVE_KEY` is decrypted with its
+        own key and encrypted with the active one, one backup at a time between other work. Crash-safe: the new
+        file gets a new name (`….k-<keyId>.enc`), is read back with the new key and compared with the plaintext
+        hash, renamed into place, the record is pointed at it, and only then the old file goes. With media on, a
+        new copy replaces the old one. Plain backups and those already on the active key count as `skipped`. A key
+        id no configured key matches refuses the whole run up front (`400 KEY_UNKNOWN`, nothing changed).
+      tags: [backups]
+      responses:
+        "200":
+          description: Result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keyId, reencrypted, skipped, failed, interrupted]
+                properties:
+                  keyId: { type: string, description: The active key. }
+                  reencrypted: { type: integer }
+                  skipped: { type: integer }
+                  failed: { type: array, items: { type: object, required: [id, error], properties: { id: { $ref: "#/components/schemas/BackupId" }, error: { type: string } } } }
+                  interrupted: { type: boolean, description: Shutdown stopped the run between two backups. }
+        "400": { description: "`KEY_UNKNOWN`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: "`FORBIDDEN`: role, or a source-scoped key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "`INVALID_STATE` (no active key) or `BUSY` (a re-encryption is running).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
 
   /v1/stats:
     get:
@@ -327,7 +477,7 @@ paths:
                   retentionDays: { type: integer }
                   media: { type: boolean }
                   liveRestore: { type: boolean }
-                  encrypted: { type: boolean, description: Backups are encrypted at rest (BACKUP_ENCRYPTION_KEY). }
+                  encrypted: { type: boolean, description: New backups are encrypted at rest (BACKUP_KEYS / BACKUP_ENCRYPTION_KEY). }
                   drillIntervalHours: { type: integer }
                   drillFailing: { type: array, items: { type: string }, description: Sources whose newest restore drill failed. }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -353,7 +503,9 @@ components:
     Unauthorized: { description: Missing or invalid API key., headers: { www-authenticate: { schema: { type: string, const: Bearer } } }, content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Forbidden: { description: "`FORBIDDEN`: role or source scope.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     NotFound: { description: "`SOURCE_NOT_FOUND` or `BACKUP_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-    Conflict: { description: "`BUSY`, `INVALID_STATE`, `TARGET_EXISTS`, `CHECKSUM_MISMATCH`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    Conflict: { description: "`BUSY`, `INVALID_STATE`, `TARGET_EXISTS`, `CHECKSUM_MISMATCH`, `OWNER_RUNNING`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    MediaError: { description: "`MEDIA_ERROR`: atc-media failed or did not answer.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    ShuttingDown: { description: "`SHUTTING_DOWN`: the service is stopping; the operation was not started or was cut off.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     OneBackup: { description: The backup., content: { application/json: { schema: { type: object, required: [backup], properties: { backup: { $ref: "#/components/schemas/Backup" } } } } } }
   schemas:
     ErrorEnvelope:
@@ -367,11 +519,12 @@ components:
             code:
               type: string
               description: >-
-                Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_ARGUMENT` (400); `UNAUTHORIZED` (401);
-                `FORBIDDEN`, `LIVE_RESTORE_DISABLED` (403); `SOURCE_NOT_FOUND`, `BACKUP_NOT_FOUND`, `NOT_FOUND` (unknown
-                route, 404); `BUSY` (the source is being backed up or restored), `SOURCE_MISSING`, `INVALID_STATE`,
-                `TARGET_EXISTS`, `CHECKSUM_MISMATCH`, `INTEGRITY_FAILED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS`
-                (409); `RATE_LIMITED` (429); `MEDIA_ERROR` (502).
+                Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `KEY_UNKNOWN`
+                (400); `UNAUTHORIZED` (401); `FORBIDDEN`, `LIVE_RESTORE_DISABLED` (403); `SOURCE_NOT_FOUND`,
+                `BACKUP_NOT_FOUND`, `COPY_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `BUSY` (the source is being backed
+                up or restored), `SOURCE_MISSING`, `INVALID_STATE`, `TARGET_EXISTS`, `CHECKSUM_MISMATCH`, `INTEGRITY_FAILED`,
+                `OWNER_RUNNING`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RANGE_NOT_SATISFIABLE` (416);
+                `RATE_LIMITED` (429); `MEDIA_ERROR` (502); `SHUTTING_DOWN` (503).
             message: { type: string }
             details: {}
     BackupId: { type: string, pattern: "^bk_[0-9a-z]{6,12}[0-9a-f]{16}$" }
@@ -397,6 +550,30 @@ components:
         verified: { type: [boolean, "null"] }
         drill: { type: [object, "null"], properties: { at: { type: string, format: date-time }, ok: { type: boolean }, detail: { type: object, description: "Table row counts (database) or entry count (tree), or the error." } } }
         media: { type: [object, "null"], properties: { fileId: { type: [string, "null"] }, error: { type: [string, "null"] } } }
+        copy:
+          type: [object, "null"]
+          description: The copy in atc-media; null when none was attempted (media off, or a backup older than the media setting).
+          properties:
+            status: { type: string, enum: [pending, stored, failed], description: "`pending`: queued or waiting for its next retry; `failed`: COPY_RETRY_MAX retries failed." }
+            attempts: { type: integer }
+            lastError: { type: [string, "null"] }
+            mediaId: { type: [string, "null"] }
+            nextAttemptAt: { type: [string, "null"], format: date-time }
+        keyId: { type: [string, "null"], description: "Key id of an encrypted file (`default` = BACKUP_ENCRYPTION_KEY); null when not encrypted." }
+    WalSegment:
+      type: object
+      required: [seq, file, size, frames, pageSize, checkpointSeq, salt1, salt2, sha256, shippedAt]
+      properties:
+        seq: { type: integer }
+        file: { type: string, description: "`<seq, 12 digits>.wal` in `WAL_SHIP_DIR/<source>/`." }
+        size: { type: integer }
+        frames: { type: integer }
+        pageSize: { type: integer }
+        checkpointSeq: { type: integer, description: From the WAL header; with the salts it names the WAL generation. }
+        salt1: { type: integer }
+        salt2: { type: integer }
+        sha256: { type: string }
+        shippedAt: { type: string, format: date-time }
     Source:
       type: object
       properties:

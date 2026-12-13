@@ -2,6 +2,7 @@ import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { resolve } from 'node:path';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 
+import { KeyRing } from './crypto/key-ring.js';
 import { EventPublisher } from './events/event-publisher.js';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
@@ -36,8 +37,11 @@ export class Config {
     this.webhookOut = v.webhookOut;
     this.schedule = Object.freeze({ ...v.schedule });
     this.allowLiveRestore = v.allowLiveRestore;
-    this.encryptionKey = v.encryptionKey;
+    this.encryptionKeys = Object.freeze({ ...v.encryptionKeys });
+    this.activeKeyId = v.activeKeyId;
     this.drillIntervalHours = v.drillIntervalHours;
+    this.copyRetryMax = v.copyRetryMax;
+    this.walShip = v.walShip ? Object.freeze({ ...v.walShip, sources: Object.freeze([...v.walShip.sources]) }) : null;
     Object.freeze(this);
   }
 
@@ -48,14 +52,19 @@ export class Config {
   /** How long the event publisher may keep delivering at shutdown when no webhook-out target sets its own timeout. */
   static PUBLISHER_CLOSE_MS = 5_000;
 
+  /** 64 hex characters of the active encryption key, or null when backups are stored unencrypted. */
+  get encryptionKey() { return this.activeKeyId === null ? null : this.encryptionKeys[this.activeKeyId] ?? null; }
+
   /** Bound on the event publisher's drain at shutdown: one delivery timeout. */
   get publisherCloseMs() { return this.webhookOut?.timeoutMs ?? Config.PUBLISHER_CLOSE_MS; }
 
   /**
-   * Force-exit budget of a graceful shutdown: the copy step in progress, the media upload in progress
-   * (`MEDIA_TIMEOUT_MS`, aborted by `stopping` but waited for up to its timeout), the event publisher's
-   * drain, the audit drain budget and a margin for the close calls. PM2's `kill_timeout` in
-   * `ecosystem.config.cjs` must exceed it with media on.
+   * Force-exit budget of a graceful shutdown: the copy step in progress, the media transfer in progress
+   * (`MEDIA_TIMEOUT_MS`: an upload, a restore's download or a reconcile listing, aborted by `stopping`
+   * but waited for up to its timeout), the event publisher's drain, the audit drain budget and a margin
+   * for the close calls. Every long file operation (SQLite copy, encrypt, decrypt, hash, tar, restore
+   * copy, re-encryption, WAL segment copy) stops at its next chunk once `stopping` fires, so none of them
+   * adds to the budget. PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it with media on.
    */
   get forceExitMs() { return Config.COPY_STEP_MS + (this.media?.timeoutMs ?? 0) + this.publisherCloseMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
@@ -66,6 +75,7 @@ export class Config {
     const keyPath = r.optional('TLS_KEY_PATH');
     if (Boolean(certPath) !== Boolean(keyPath)) throw new ConfigError('TLS_CERT_PATH and TLS_KEY_PATH must be set together');
     const dbPath = r.optional('DB_PATH') || './data/backup.db';
+    /** @type {Source[]} */
     const sources = [...Config.#parseSources(r.optional('BACKUP_SOURCES'), 'sqlite', 'BACKUP_SOURCES')];
     for (const t of Config.#parseSources(r.optional('BACKUP_TREES'), 'tree', 'BACKUP_TREES')) {
       if (sources.some((s) => s.id === t.id)) throw new ConfigError(`BACKUP_TREES id "${t.id}" is also a BACKUP_SOURCES id`);
@@ -80,6 +90,8 @@ export class Config {
       if (s.path.startsWith(`${backupDir}/`) || s.path.startsWith(`${restoreDir}/`)) throw new ConfigError(`${name} "${s.id}" lies inside BACKUP_DIR or RESTORE_DIR`);
       if (s.kind === 'tree' && [backupDir, restoreDir].some((d) => d === s.path || d.startsWith(`${s.path}/`))) throw new ConfigError(`${name} "${s.id}" contains BACKUP_DIR or RESTORE_DIR`);
     }
+    Config.#parseOwnerUrls(r, sources);
+    const keys = Config.#parseKeys(r);
     return new Config({
       port: r.port('PORT', 3017),
       host: r.optional('HOST') || '0.0.0.0',
@@ -106,9 +118,90 @@ export class Config {
         pagesPerStep: r.integer('PAGES_PER_STEP', 100_000, { min: 1 }),
       },
       allowLiveRestore: r.boolean('ALLOW_LIVE_RESTORE', false),
-      encryptionKey: Config.#parseKey(r.optional('BACKUP_ENCRYPTION_KEY')),
+      encryptionKeys: keys.keys,
+      activeKeyId: keys.activeId,
       drillIntervalHours: r.integer('DRILL_INTERVAL_HOURS', 24, { min: 0, max: 8_760 }),
+      copyRetryMax: r.integer('COPY_RETRY_MAX', 5, { min: 0, max: 50 }),
+      walShip: Config.#parseWalShip(r, sources, backupDir, restoreDir),
     });
+  }
+
+  /**
+   * `BACKUP_OWNER_URLS=id=url,...`: the base URL of the service that owns a database source. A live
+   * restore asks its `/health` first and refuses while it answers. https only (http with ALLOW_INSECURE_URLS).
+   * @param {EnvReader} r @param {Source[]} sources
+   */
+  static #parseOwnerUrls(r, sources) {
+    for (const s of sources) s.ownerUrl = null;
+    const raw = r.optional('BACKUP_OWNER_URLS');
+    for (const entry of raw.split(',').map((x) => x.trim()).filter(Boolean)) {
+      const at = entry.indexOf('=');
+      const id = at > 0 ? entry.slice(0, at).trim() : '';
+      const source = sources.find((s) => s.id === id);
+      if (!source) throw new ConfigError(`BACKUP_OWNER_URLS entry "${entry}" needs id=url with a BACKUP_SOURCES id`);
+      if (source.kind !== 'sqlite') throw new ConfigError(`BACKUP_OWNER_URLS "${id}" is a tree source; only database sources are restored live`);
+      if (source.ownerUrl) throw new ConfigError(`BACKUP_OWNER_URLS id "${id}" is listed twice`);
+      // The reader's URL rule (https only, no credentials) applied to one entry.
+      source.ownerUrl = new EnvReader({ OWNER_URL: entry.slice(at + 1).trim(), ALLOW_INSECURE_URLS: r.optional('ALLOW_INSECURE_URLS') }).url('OWNER_URL', { required: true });
+    }
+  }
+
+  /**
+   * Encryption keys. `BACKUP_KEYS=id:hex,...` with `BACKUP_ACTIVE_KEY`, and the single-key form
+   * `BACKUP_ENCRYPTION_KEY=hex`, which is the key id `default` (the id every backup encrypted before key
+   * ids existed carries). Both forms may be combined while rotating away from the single key.
+   * @param {EnvReader} r @returns {{ keys: Record<string, string>, activeId: string|null }}
+   */
+  static #parseKeys(r) {
+    /** @type {Record<string, string>} */
+    const keys = {};
+    const single = Config.#parseKey(r.optional('BACKUP_ENCRYPTION_KEY'), 'BACKUP_ENCRYPTION_KEY');
+    for (const entry of r.optional('BACKUP_KEYS').split(',').map((x) => x.trim()).filter(Boolean)) {
+      const at = entry.indexOf(':');
+      const id = at > 0 ? entry.slice(0, at).trim() : '';
+      if (!KeyRing.ID_PATTERN.test(id)) throw new ConfigError('BACKUP_KEYS entries are id:hex with a lowercase id (letters, digits, dash, underscore; up to 32)');
+      if (Object.hasOwn(keys, id)) throw new ConfigError(`BACKUP_KEYS id "${id}" is listed twice`);
+      if (id === KeyRing.DEFAULT_ID && single) throw new ConfigError(`BACKUP_KEYS names "${KeyRing.DEFAULT_ID}", the id of BACKUP_ENCRYPTION_KEY; set it in one place`);
+      keys[id] = /** @type {string} */ (Config.#parseKey(entry.slice(at + 1).trim(), `BACKUP_KEYS "${id}"`));
+    }
+    if (single) keys[KeyRing.DEFAULT_ID] = single;
+    const ids = Object.keys(keys);
+    const active = r.optional('BACKUP_ACTIVE_KEY');
+    if (active) {
+      if (!ids.includes(active)) throw new ConfigError(`BACKUP_ACTIVE_KEY "${active}" is not a configured key id (${ids.join(', ') || 'no keys set'})`);
+      return { keys, activeId: active };
+    }
+    if (ids.length > 1) throw new ConfigError('BACKUP_ACTIVE_KEY is required when more than one encryption key is configured');
+    return { keys, activeId: ids[0] ?? null };
+  }
+
+  /**
+   * WAL shipping for a standby: `WAL_SHIP_DIR` turns it on for every database source, or only for those
+   * in `WAL_SHIP_SOURCES`.
+   * @param {EnvReader} r @param {Source[]} sources @param {string} backupDir @param {string} restoreDir
+   */
+  static #parseWalShip(r, sources, backupDir, restoreDir) {
+    const raw = r.optional('WAL_SHIP_DIR');
+    const listed = r.optional('WAL_SHIP_SOURCES').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!raw) {
+      if (listed.length) throw new ConfigError('WAL_SHIP_SOURCES needs WAL_SHIP_DIR');
+      return null;
+    }
+    const dir = resolve(raw);
+    for (const d of [backupDir, restoreDir]) {
+      if (dir === d || dir.startsWith(`${d}/`) || d.startsWith(`${dir}/`)) throw new ConfigError('WAL_SHIP_DIR must lie outside BACKUP_DIR and RESTORE_DIR');
+    }
+    for (const id of listed) {
+      const s = sources.find((x) => x.id === id);
+      if (!s || s.kind !== 'sqlite') throw new ConfigError(`WAL_SHIP_SOURCES "${id}" is not a BACKUP_SOURCES id`);
+    }
+    const ids = listed.length ? [...new Set(listed)] : sources.filter((s) => s.kind === 'sqlite').map((s) => s.id);
+    return {
+      dir,
+      sources: ids,
+      intervalSec: r.integer('WAL_SHIP_INTERVAL_SEC', 300, { min: 5, max: 86_400 }),
+      keep: r.integer('WAL_SHIP_KEEP', 288, { min: 1, max: 100_000 }),
+    };
   }
 
   /**
@@ -127,15 +220,15 @@ export class Config {
       const abs = resolve(path);
       if (out.some((s) => s.id === id)) throw new ConfigError(`${name} id "${id}" is listed twice`);
       if (out.some((s) => s.path === abs)) throw new ConfigError(`${name} path "${path}" is listed twice`);
-      out.push({ id, path: abs, kind });
+      out.push({ id, path: abs, kind, ownerUrl: null });
     }
     return out;
   }
 
-  /** `BACKUP_ENCRYPTION_KEY`: 64 hex characters (32 bytes), empty = backups are stored unencrypted. @param {string} raw @returns {string|null} */
-  static #parseKey(raw) {
+  /** 64 hex characters (32 bytes), empty = none. @param {string} raw @param {string} name @returns {string|null} */
+  static #parseKey(raw, name) {
     if (!raw) return null;
-    if (!/^[0-9a-fA-F]{64}$/.test(raw)) throw new ConfigError('BACKUP_ENCRYPTION_KEY must be 64 hex characters (32 bytes)');
+    if (!/^[0-9a-fA-F]{64}$/.test(raw)) throw new ConfigError(`${name} must be 64 hex characters (32 bytes)`);
     return raw.toLowerCase();
   }
 

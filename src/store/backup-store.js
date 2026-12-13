@@ -7,7 +7,15 @@ export class BackupStore {
     const raw = db.raw;
     this.stmt = {
       insert: raw.prepare('INSERT INTO backups (id, source, status, trigger, created_by, started_at) VALUES (?, ?, \'running\', ?, ?, ?)'),
-      finishOk: raw.prepare('UPDATE backups SET status = \'ok\', file = ?, size = ?, sha256 = ?, pages = ?, format = ?, encrypted = ?, finished_at = ?, verified_at = ?, verify_ok = 1 WHERE id = ?'),
+      finishOk: raw.prepare('UPDATE backups SET status = \'ok\', file = ?, size = ?, sha256 = ?, pages = ?, format = ?, encrypted = ?, key_id = ?, finished_at = ?, verified_at = ?, verify_ok = 1 WHERE id = ?'),
+      rekeyed: raw.prepare('UPDATE backups SET file = ?, size = ?, sha256 = ?, key_id = ?, verified_at = ?, verify_ok = 1 WHERE id = ? AND status = \'ok\''),
+      notWithKey: raw.prepare('SELECT * FROM backups WHERE status = \'ok\' AND encrypted = 1 AND (key_id IS NULL OR key_id != ?) ORDER BY started_at, id'),
+      filesOf: raw.prepare('SELECT file FROM backups WHERE source = ? AND file IS NOT NULL'),
+      okAll: raw.prepare('SELECT * FROM backups WHERE status = \'ok\' ORDER BY started_at, id'),
+      copyQueue: raw.prepare('UPDATE backups SET copy_status = \'pending\', copy_attempts = 0, copy_next_at = ?, media_id = NULL, media_error = ? WHERE id = ?'),
+      copyStored: raw.prepare('UPDATE backups SET copy_status = \'stored\', copy_attempts = copy_attempts + 1, copy_next_at = NULL, media_id = ?, media_error = NULL WHERE id = ?'),
+      copyFailed: raw.prepare('UPDATE backups SET copy_status = ?, copy_attempts = copy_attempts + 1, copy_next_at = ?, media_id = NULL, media_error = ? WHERE id = ?'),
+      copyDue: raw.prepare('SELECT * FROM backups WHERE copy_status = \'pending\' AND copy_next_at <= ? AND status = \'ok\' ORDER BY copy_next_at, id LIMIT ?'),
       drill: raw.prepare('UPDATE backups SET drill_at = ?, drill_ok = ?, drill_detail = ? WHERE id = ?'),
       lastDrill: raw.prepare('SELECT MAX(drill_at) AS at FROM backups WHERE source = ?'),
       lastDrilled: raw.prepare('SELECT drill_at, drill_ok FROM backups WHERE source = ? AND drill_at IS NOT NULL ORDER BY drill_at DESC LIMIT 1'),
@@ -15,11 +23,9 @@ export class BackupStore {
       finishFailed: raw.prepare('UPDATE backups SET status = \'failed\', error = ?, finished_at = ? WHERE id = ?'),
       get: raw.prepare('SELECT * FROM backups WHERE id = ?'),
       verify: raw.prepare('UPDATE backups SET verified_at = ?, verify_ok = ? WHERE id = ?'),
-      media: raw.prepare('UPDATE backups SET media_id = ?, media_error = ? WHERE id = ?'),
       delete: raw.prepare('DELETE FROM backups WHERE id = ?'),
       running: raw.prepare('SELECT * FROM backups WHERE status = \'running\''),
       okOf: raw.prepare('SELECT * FROM backups WHERE source = ? AND status = \'ok\' ORDER BY started_at DESC, id DESC'),
-      uploadPending: raw.prepare('SELECT * FROM backups WHERE status = \'ok\' AND media_id IS NULL AND media_error IS NOT NULL ORDER BY started_at DESC LIMIT ?'),
       failedOf: raw.prepare('SELECT id FROM backups WHERE source = ? AND status = \'failed\' ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?'),
       summary: raw.prepare(`SELECT source,
           MAX(started_at) AS last_at,
@@ -36,8 +42,32 @@ export class BackupStore {
   /** @param {string} id @param {string} source @param {import('../types.js').BackupTrigger} trigger @param {string} by @param {number} now */
   insert(id, source, trigger, by, now) { this.stmt.insert.run(id, source, trigger, by, now); }
 
-  /** @param {string} id @param {{ file: string, size: number, sha256: string, pages: number|null, format: 'sqlite'|'tar.gz', encrypted: boolean }} f @param {number} now */
-  finishOk(id, f, now) { this.stmt.finishOk.run(f.file, f.size, f.sha256, f.pages, f.format, f.encrypted ? 1 : 0, now, now, id); }
+  /** @param {string} id @param {{ file: string, size: number, sha256: string, pages: number|null, format: 'sqlite'|'tar.gz', keyId: string|null }} f @param {number} now */
+  finishOk(id, f, now) { this.stmt.finishOk.run(f.file, f.size, f.sha256, f.pages, f.format, f.keyId ? 1 : 0, f.keyId, now, now, id); }
+
+  /** A file re-encrypted with another key; false when the backup is gone. @param {string} id @param {{ file: string, size: number, sha256: string, keyId: string }} f @param {number} now */
+  rekeyed(id, f, now) { return Number(this.stmt.rekeyed.run(f.file, f.size, f.sha256, f.keyId, now, id).changes) === 1; }
+
+  /** Successful encrypted backups written with a key other than `keyId`, oldest first. @param {string} keyId @returns {BackupRow[]} */
+  notWithKey(keyId) { return /** @type {any} */ (this.stmt.notWithKey.all(keyId)); }
+
+  /** File names the records of a source point at. @param {string} source @returns {Set<string>} */
+  filesOf(source) { return new Set(this.stmt.filesOf.all(source).map((r) => String(r.file))); }
+
+  /** Every successful backup, oldest first. @returns {BackupRow[]} */
+  okAll() { return /** @type {any} */ (this.stmt.okAll.all()); }
+
+  /** Queue a fresh copy to atc-media, due at `at`. @param {string} id @param {number} at @param {string|null} [reason] */
+  copyQueue(id, at, reason = null) { this.stmt.copyQueue.run(at, reason ? reason.slice(0, 500) : null, id); }
+
+  /** @param {string} id @param {string} mediaId */
+  copyStored(id, mediaId) { this.stmt.copyStored.run(mediaId, id); }
+
+  /** A failed upload attempt: `pending` with the next try at `nextAt`, or `failed` when the retries are spent. @param {string} id @param {string} error @param {'pending'|'failed'} status @param {number|null} nextAt */
+  copyFailed(id, error, status, nextAt) { this.stmt.copyFailed.run(status, nextAt, error.slice(0, 500), id); }
+
+  /** Pending copies whose next try is due, soonest first. @param {number} now @param {number} limit @returns {BackupRow[]} */
+  copyDue(now, limit) { return /** @type {any} */ (this.stmt.copyDue.all(now, limit)); }
 
   /** @param {string} id @param {boolean} ok @param {object} detail @param {number} now */
   setDrill(id, ok, detail, now) { this.stmt.drill.run(now, ok ? 1 : 0, JSON.stringify(detail).slice(0, 2_000), id); }
@@ -60,9 +90,6 @@ export class BackupStore {
   /** @param {string} id @param {boolean} ok @param {number} now */
   setVerify(id, ok, now) { this.stmt.verify.run(now, ok ? 1 : 0, id); }
 
-  /** @param {string} id @param {string|null} mediaId @param {string|null} error */
-  setMedia(id, mediaId, error) { this.stmt.media.run(mediaId, error ? error.slice(0, 500) : null, id); }
-
   /** @param {string} id */
   delete(id) { this.stmt.delete.run(id); }
 
@@ -71,9 +98,6 @@ export class BackupStore {
 
   /** Successful backups of one source, newest first. @param {string} source @returns {BackupRow[]} */
   okOf(source) { return /** @type {any} */ (this.stmt.okOf.all(source)); }
-
-  /** Successful backups whose copy to atc-media failed, newest first. @param {number} limit @returns {BackupRow[]} */
-  uploadPending(limit) { return /** @type {any} */ (this.stmt.uploadPending.all(limit)); }
 
   /** Ids of failed rows of a source beyond the newest `keep`. @param {string} source @param {number} keep @returns {string[]} */
   failedBeyond(source, keep) { return this.stmt.failedOf.all(source, keep).map((r) => String(r.id)); }

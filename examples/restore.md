@@ -31,9 +31,31 @@ bk -X POST $BACKUP/v1/backups/bk_m1x2y3z4a1b2c3d4e5f60718/restore -d '{"live":tr
 
 3. Start the service again (`pm2 start atc-auth`).
 
+While the service still runs the restore is refused:
+
+```json
+{ "error": { "code": "OWNER_RUNNING", "message": "the owner of \"atc-auth\" is running (its /health answered 200); stop it first, or pass force", "details": { "detectedBy": "its /health answered 200" } } }
+```
+
+Two checks, in order: the owner's `/health` from `BACKUP_OWNER_URLS=atc-auth=https://auth.internal:3001` (any answer within 2 s counts as running), then a lock probe on the database file: `BEGIN IMMEDIATE` with `busy_timeout = 0`, rolled back at once, so the probe never keeps the lock and never waits. `"force": true` skips both, for an owner you know is stopped but whose `/health` is answered by something else (a load balancer).
+
 What happens: a `pre-restore` safety backup of the current file is taken first (if that fails, nothing is restored), the backup is copied next to the live file, checked again, the old `-wal`/`-shm` files are removed and the copy is renamed over the live file in one step.
 
 Pitfalls:
 - `confirm` must equal the backup's source id, and `target` cannot be combined with `live` (`400 INVALID_ARGUMENT`).
-- Restoring while the service runs leaves it writing to the replaced file. Always stop it first.
+- Restoring while the service runs leaves it writing to the replaced file. Always stop it first; the guard catches a running owner only through its `/health` or a write in progress, so an idle owner without `BACKUP_OWNER_URLS` is not detected.
 - To undo a live restore, restore the safety backup the same way.
+
+## From the atc-media copy
+
+When the local file is lost (disk failure, a deleted `BACKUP_DIR`), restore the off-host copy:
+
+```bash
+bk -X POST $BACKUP/v1/backups/bk_m1x2y3z4a1b2c3d4e5f60718/restore -d '{"target":"auth-from-media.db","from":"media"}'
+```
+
+```json
+{ "live": false, "target": "auth-from-media.db", "from": "media", "size": 241664, "sha256": "9f2c…", "...": "..." }
+```
+
+The copy is streamed to a temporary file next to the backups, its size is capped at the recorded size while it arrives, and its SHA-256 must equal the record; then it is decrypted (when encrypted) and written out exactly like a local restore, live included. `404 COPY_NOT_FOUND` when the backup has no stored copy (`copy.status` is not `stored`), media is off, or atc-media no longer has the file; `409 CHECKSUM_MISMATCH` when the copy differs; `502 MEDIA_ERROR` when atc-media fails.

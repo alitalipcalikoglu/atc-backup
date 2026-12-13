@@ -31,5 +31,16 @@ export class Database extends CoreDatabase {
     CREATE INDEX backups_source ON backups (source, started_at DESC);
     CREATE INDEX backups_started ON backups (started_at DESC);
     `,
+    `
+    -- v1.41: copy state for the retry worker, and the key id of an encrypted file.
+    ALTER TABLE backups ADD COLUMN copy_status TEXT CHECK (copy_status IN ('pending', 'stored', 'failed'));
+    ALTER TABLE backups ADD COLUMN copy_attempts INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE backups ADD COLUMN copy_next_at INTEGER;
+    ALTER TABLE backups ADD COLUMN key_id TEXT;
+    UPDATE backups SET copy_status = 'stored', copy_attempts = 1 WHERE media_id IS NOT NULL;
+    UPDATE backups SET copy_status = 'pending', copy_attempts = 1, copy_next_at = 0 WHERE media_id IS NULL AND media_error IS NOT NULL AND status = 'ok';
+    UPDATE backups SET key_id = 'default' WHERE encrypted = 1;
+    CREATE INDEX backups_copy_due ON backups (copy_status, copy_next_at) WHERE copy_status = 'pending';
+    `,
   ];
 }

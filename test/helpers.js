@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +8,7 @@ import { Config } from '../src/config.js';
 import { Database } from '../src/db.js';
 import { BackupService } from '../src/domain/backup-service.js';
 import { BackupApi } from '../src/http/backup-api.js';
+import { MediaNotFound } from '../src/net/media-client.js';
 import { BackupStore } from '../src/store/backup-store.js';
 
 export const ADMIN_KEY = 'a'.repeat(40);
@@ -47,21 +49,43 @@ export function testEnv(dir, overrides = {}) {
   };
 }
 
-/** @param {string} dir @param {Record<string, string>} [overrides] @param {{ now?: () => number, media?: any, publisher?: any }} [o] */
+/** @param {string} dir @param {Record<string, string>} [overrides] @param {{ now?: () => number, media?: any, publisher?: any, fetchImpl?: any, store?: BackupStore }} [o] */
 export function testService(dir, overrides, o = {}) {
   const config = Config.fromEnv(testEnv(dir, overrides));
   const db = new Database(':memory:');
-  const store = new BackupStore(db);
-  const service = new BackupService({ config, store, media: o.media ?? null, publisher: o.publisher, now: o.now });
+  const store = o.store ?? new BackupStore(db);
+  const service = new BackupService({ config, store, media: o.media ?? null, publisher: o.publisher, now: o.now, fetchImpl: o.fetchImpl });
   return { config, db, store, service };
 }
 
-/** @param {string} dir @param {Record<string, string>} [overrides] @param {object} [deps] @param {{ now?: () => number, media?: any }} [o] */
+/** @param {string} dir @param {Record<string, string>} [overrides] @param {object} [deps] @param {{ now?: () => number, media?: any, fetchImpl?: any }} [o] */
 export async function buildApp(dir, overrides, deps = {}, o = {}) {
   const t = testService(dir, overrides, o);
   const app = await new BackupApi({ ...t, version: readServiceVersion(import.meta.url), ...deps }).build();
   await app.ready();
   return { app, ...t };
+}
+
+/**
+ * An in-memory atc-media with the MediaClient surface the service uses.
+ * @returns {{ files: Map<string, { id: string, name: string, size: number, buf: Buffer }>, upload: any, download: any, list: any, delete: any }}
+ */
+export function fakeMedia() {
+  /** @type {Map<string, { id: string, name: string, size: number, buf: Buffer }>} */
+  const files = new Map();
+  let n = 0;
+  return {
+    files,
+    upload: async (/** @type {string} */ path, /** @type {string} */ name) => { const buf = readFileSync(path); const id = `m${++n}`; files.set(id, { id, name, size: buf.length, buf }); return { id, size: buf.length }; },
+    download: async (/** @type {string} */ id, /** @type {string} */ dest) => {
+      const f = files.get(id);
+      if (!f) throw new MediaNotFound(id);
+      writeFileSync(dest, f.buf, { mode: 0o600 });
+      return { size: f.buf.length, sha256: createHash('sha256').update(f.buf).digest('hex') };
+    },
+    list: async function* () { for (const f of files.values()) yield { id: f.id, name: f.name, size: f.size, sha256: '' }; },
+    delete: async (/** @type {string} */ id) => { files.delete(id); },
+  };
 }
 
 /** @param {string} key */

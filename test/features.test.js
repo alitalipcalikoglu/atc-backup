@@ -85,12 +85,12 @@ test('encryption: stored files are AES-GCM encrypted, verify and restore decrypt
   }
   const other = testService(w.dir, { BACKUP_ENCRYPTION_KEY: 'cd'.repeat(32) });
   other.store.insert('bk_x', 'app', 'manual', 'x', 1);
-  other.store.finishOk('bk_x', { file: db.file ?? '', size: Number(db.size), sha256: db.sha256 ?? '', pages: null, format: 'sqlite', encrypted: true }, 2);
+  other.store.finishOk('bk_x', { file: db.file ?? '', size: Number(db.size), sha256: db.sha256 ?? '', pages: null, format: 'sqlite', keyId: 'default' }, 2);
   assert.match(String((await other.service.verify('bk_x')).integrity), /wrong key/);
   const keyless = testService(w.dir);
   keyless.store.insert('bk_y', 'app', 'manual', 'x', 1);
-  keyless.store.finishOk('bk_y', { file: db.file ?? '', size: Number(db.size), sha256: db.sha256 ?? '', pages: null, format: 'sqlite', encrypted: true }, 2);
-  assert.match(String((await keyless.service.verify('bk_y')).integrity), /BACKUP_ENCRYPTION_KEY is not set/);
+  keyless.store.finishOk('bk_y', { file: db.file ?? '', size: Number(db.size), sha256: db.sha256 ?? '', pages: null, format: 'sqlite', keyId: 'default' }, 2);
+  await assert.rejects(keyless.service.verify('bk_y'), (/** @type {any} */ e) => e.code === 'KEY_UNKNOWN' && e.statusCode === 400 && /key "default"/.test(e.message));
 });
 
 test('drill: restores into a scratch place and reads it back; table counts for databases, entries for trees; failures are recorded and announced', async (t) => {

@@ -243,27 +243,36 @@ test('run: a failed insert does not leave the source busy; recover sweeps every 
   assert.equal(service.isStale(clock.now() - 20 * 60_000), true);
 });
 
-test('media: a failed upload is retried on later ticks, at most three times; restore reports the plaintext size', async (t) => {
+test('media: a failed copy is retried with bounded backoff up to COPY_RETRY_MAX; restore reports the plaintext size', async (t) => {
   const w = workspace();
   t.after(w.cleanup);
   let fail = true;
   let ups = 0;
+  const clock = manualClock();
+  /** @type {any[]} */ const events = [];
+  const publisher = { publish: (/** @type {string} */ type, /** @type {any} */ data) => events.push({ type, ...data }), metricLines: () => [], close: async () => {} };
   const media = { upload: async () => { ups++; if (fail) throw new Error('503'); return { id: `m${ups}`, size: 1 }; }, delete: async () => {} };
-  const { service, store } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: 'ab'.repeat(32), BACKUP_INTERVAL_MIN: '0' }, { media });
+  const { service, store } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: 'ab'.repeat(32), BACKUP_INTERVAL_MIN: '0', COPY_RETRY_MAX: '2' }, { media, now: clock.now, publisher });
   const b = await service.run('app', { trigger: 'manual', by: 'x' });
-  assert.deepEqual([b.media_id, b.media_error, ups], [null, '503', 1]);
-  await service.retryUploads(); await service.retryUploads();
-  assert.equal(ups, 3);
+  assert.deepEqual([b.media_id, b.media_error, b.copy_status, b.copy_attempts, ups], [null, '503', 'pending', 1, 1]);
+  assert.equal(b.copy_next_at, clock.now() + BackupService.COPY_BACKOFF_BASE_MS);
+  await service.retryCopies();
+  assert.equal(ups, 1, 'not due before the backoff has passed');
+  clock.advance(BackupService.COPY_BACKOFF_BASE_MS);
+  await service.retryCopies();
+  assert.deepEqual([ups, store.get(b.id)?.copy_status, store.get(b.id)?.copy_attempts, store.get(b.id)?.copy_next_at], [2, 'pending', 2, clock.now() + 2 * BackupService.COPY_BACKOFF_BASE_MS], 'the delay doubles');
+  clock.advance(2 * BackupService.COPY_BACKOFF_BASE_MS);
+  await service.retryCopies();
+  assert.deepEqual([ups, store.get(b.id)?.copy_status, store.get(b.id)?.copy_next_at], [3, 'failed', null], 'the first attempt and two retries, then failed');
+  assert.equal(events.filter((e) => e.type === 'ops.backup.failed' && e.stage === 'copy').length, 1, 'giving up is announced once');
+  clock.advance(BackupService.COPY_BACKOFF_MAX_MS);
+  await service.retryCopies();
+  assert.equal(ups, 3, 'a failed copy is not retried by the worker');
   fail = false;
-  await service.retryUploads();
-  assert.deepEqual([ups, store.get(b.id)?.media_id], [4, 'm4']);
-  await service.retryUploads();
-  assert.equal(ups, 4, 'nothing pending any more');
-  const c = await service.run('app', { trigger: 'manual', by: 'x' });
-  fail = true;
-  const d = await service.run('app', { trigger: 'manual', by: 'x' });
-  for (let i = 0; i < 6; i++) await service.retryUploads();
-  assert.deepEqual([c.media_id !== null, store.get(d.id)?.media_id, ups], [true, null, 5 + 1 + BackupService.UPLOAD_RETRIES], 'bounded');
+  const again = await service.copy(b.id);
+  assert.deepEqual([ups, again.copy_status, again.media_id, again.copy_attempts, again.media_error], [4, 'stored', 'm4', 1, null], 'POST copy retries on demand with a fresh budget');
+  assert.throws(() => service.copy(b.id), code('INVALID_STATE'), 'already stored');
+  assert.equal(BackupService.copyBackoffMs(30), BackupService.COPY_BACKOFF_MAX_MS, 'bounded');
 
   const { statSync } = await import('node:fs');
   const r = await service.restore(b.id, { target: 'plain.db', by: 'x' });

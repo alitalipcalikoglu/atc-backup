@@ -14,12 +14,15 @@ import { Cipher } from './crypto/cipher.js';
  */
 export class StandbyPull {
   /**
-   * @param {{ url: string, apiKey: string, encryptionKey?: string, fetchImpl?: typeof fetch, downloadTimeoutMs?: number }} o
+   * `encryptionKey` is the key id `default`; `keys` (id -> hex, as `BACKUP_KEYS`) adds the others, so a
+   * snapshot written after a key rotation is opened with the key its `keyId` names.
+   * @param {{ url: string, apiKey: string, encryptionKey?: string, keys?: Record<string, string>, fetchImpl?: typeof fetch, downloadTimeoutMs?: number }} o
    */
-  constructor({ url, apiKey, encryptionKey = '', fetchImpl = fetch, downloadTimeoutMs = StandbyPull.DOWNLOAD_TIMEOUT_MS }) {
+  constructor({ url, apiKey, encryptionKey = '', keys = {}, fetchImpl = fetch, downloadTimeoutMs = StandbyPull.DOWNLOAD_TIMEOUT_MS }) {
     this.url = url.replace(/\/+$/, '');
     this.apiKey = apiKey;
-    this.cipher = encryptionKey ? Cipher.fromHex(encryptionKey) : null;
+    /** @type {Map<string, Cipher>} */
+    this.ciphers = new Map(Object.entries({ ...keys, ...(encryptionKey ? { default: encryptionKey } : {}) }).map(([id, hex]) => [id, Cipher.fromHex(hex)]));
     this.fetch = fetchImpl;
     this.downloadTimeoutMs = downloadTimeoutMs;
   }
@@ -42,7 +45,8 @@ export class StandbyPull {
     const latest = /** @type {{ items: any[] }} */ (await list.json()).items[0];
     if (!latest) throw new Error(`no successful backup of ${source} on the primary yet`);
     if (latest.format !== 'sqlite') throw new Error(`${source} is a file-tree backup; restore it by hand (see examples/standby.md)`);
-    if (latest.encrypted && !this.cipher) throw new Error('the backup is encrypted; set BACKUP_ENCRYPTION_KEY');
+    const cipher = latest.encrypted ? this.ciphers.get(String(latest.keyId ?? 'default')) : null;
+    if (latest.encrypted && !cipher) throw new Error(`the backup is encrypted with key "${latest.keyId ?? 'default'}"; set BACKUP_ENCRYPTION_KEY (key default) or BACKUP_KEYS`);
     const marker = StandbyPull.markerOf(target);
     if (existsSync(target) && existsSync(marker) && JSON.parse(readFileSync(marker, 'utf8')).backupId === latest.id) return { status: 'current', backupId: latest.id, sha256: latest.sha256 };
 
@@ -65,7 +69,7 @@ export class StandbyPull {
       if (received !== expected) throw new Error(`download is ${received} bytes, the primary recorded ${expected}`);
       const sha256 = hash.digest('hex');
       if (sha256 !== latest.sha256) throw new Error(`checksum mismatch: got ${sha256}, the primary recorded ${latest.sha256}`);
-      if (this.cipher) await this.cipher.decrypt(download, plain);
+      if (cipher) await cipher.decrypt(download, plain);
       else await rename(download, plain);
       const db = new DatabaseSync(plain, { readOnly: true });
       try {

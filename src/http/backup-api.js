@@ -5,8 +5,10 @@ import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
+import { Cursor, CursorError } from '@atc-web/atc-service-core/pagination';
 import { BackupError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
+import { ByteRange } from './byte-range.js';
 import { Schemas } from './schemas.js';
 import { Views } from './views.js';
 import { AuditMetrics } from '../audit-metrics.js';
@@ -22,6 +24,9 @@ import { AuditMetrics } from '../audit-metrics.js';
 export class BackupApi {
   static READY_CACHE_MS = 10_000;
 
+  /** @param {Record<string, unknown>} p @returns {p is { seq: number }} */
+  static isSeqCursor(p) { return Number.isSafeInteger(p.seq) && Number(p.seq) > 0; }
+
   /**
    * @param {object} deps
    * @param {Config} deps.config
@@ -30,9 +35,11 @@ export class BackupApi {
    * @param {string} deps.version
    * @param {import('../types.js').Logger} [deps.logger]
    * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
+   * @param {import('../domain/wal-shipper.js').WalShipper|null} [deps.walShipper]
    */
-  constructor({ config, audit, service, db, version, logger }) {
+  constructor({ config, audit, service, db, version, logger, walShipper = null }) {
     this.config = config;
+    this.walShipper = walShipper;
     this.audit = audit;
     this.service = service;
     this.db = db;
@@ -73,7 +80,7 @@ export class BackupApi {
       extra: () => ({ sources: config.sources.length, schedule: config.schedule.intervalMin ? `every ${config.schedule.intervalMin} min` : 'manual', media: config.media ? 'enabled' : 'disabled', liveRestore: config.allowLiveRestore ? 'enabled' : 'disabled' }),
     });
     registerOpenApi(app, new URL('../../openapi.yaml', import.meta.url));
-    registerInfo(app, { service: 'atc-backup', version: this.version, capabilities: ['online-backup', 'integrity-check', 'sha256', 'retention', 'restore-to-file', 'live-restore', 'media-upload', 'source-scoped-keys'], schemaVersion: this.db.schemaVersion });
+    registerInfo(app, { service: 'atc-backup', version: this.version, capabilities: ['online-backup', 'integrity-check', 'sha256', 'retention', 'restore-to-file', 'live-restore', 'live-restore-guard', 'media-upload', 'media-restore', 'copy-retry', 'reconcile', 'key-rotation', 'range-download', 'wal-shipping', 'source-scoped-keys'], schemaVersion: this.db.schemaVersion });
     await app.register((api) => this.#registerV1(api), { prefix: '/v1' });
     await app.register((ops) => this.#registerMetrics(ops));
     return app;
@@ -102,6 +109,8 @@ export class BackupApi {
       return row;
     };
     const target = (/** @type {FastifyRequest} */ r) => ({ type: 'backup', id: /** @type {any} */ (r.params).id });
+    /** Reconcile and rekey touch every source: a source-scoped key may not run them. */
+    const unscoped = (/** @type {FastifyRequest} */ r) => { if (r.apiKey.sources) throw new BackupError('FORBIDDEN', 'this action covers every source; use a key without a source scope'); };
 
     api.get('/sources', read, async (request) => ({ items: (await s.sources()).filter((x) => visible(request, x.id)).map(Views.source), nextCursor: null }));
 
@@ -109,6 +118,25 @@ export class BackupApi {
       const id = sourceOf(request);
       s.source(id);
       return { source: Views.source(/** @type {any} */ ((await s.sources()).find((x) => x.id === id))) };
+    });
+
+    api.get('/sources/:id/wal', { ...read, schema: { params: Schemas.sourceParams, querystring: Schemas.walQuery } }, async (request) => {
+      const id = sourceOf(request);
+      s.source(id);
+      if (!this.walShipper?.ships(id)) throw new BackupError('INVALID_STATE', `WAL shipping is not enabled for "${id}" (WAL_SHIP_DIR, WAL_SHIP_SOURCES)`);
+      const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
+      const limit = q.limit ? Number(q.limit) : 50;
+      let beforeSeq;
+      if (q.cursor) {
+        try { beforeSeq = Cursor.decode(q.cursor, BackupApi.isSeqCursor).seq; } catch (err) {
+          if (err instanceof CursorError) throw new BackupError('INVALID_CURSOR', 'cursor is not valid');
+          throw err;
+        }
+      }
+      const r = await this.walShipper.list(id, { limit, beforeSeq: /** @type {number|undefined} */ (beforeSeq) });
+      const page = r.rows.slice(0, limit);
+      const last = page.at(-1);
+      return { items: page.map(Views.walSegment), nextCursor: r.rows.length > limit && last ? Cursor.encode({ seq: last.seq }) : null, lastShippedAt: Views.iso(r.lastShippedAt), lastCheckedAt: Views.iso(r.lastCheckedAt), lastError: r.lastError };
     });
 
     api.post('/sources/:id/backups', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.create', (_r, b) => ({ type: 'backup', id: b?.backup?.id ?? '' }), (r, b) => ({ source: /** @type {any} */ (r.params).id, status: b?.backup?.status })) }, ...write, schema: { params: Schemas.sourceParams } }, async (request, reply) => {
@@ -131,11 +159,23 @@ export class BackupApi {
 
     api.get('/backups/:id/download', { config: { audit: AuditClient.route('atc-backup.backup.download', target, (r) => ({ source: s.store.get(/** @type {any} */ (r.params).id)?.source })) }, ...admin, schema: { params: Schemas.idParams } }, async (request, reply) => {
       const f = await s.file(backupOf(request).id);
+      reply.header('accept-ranges', 'bytes');
+      reply.header('x-checksum-sha256', String(f.row.sha256));
+      const range = ByteRange.parse(request.headers.range, f.size);
+      if (range === 'unsatisfiable') {
+        reply.header('content-range', `bytes */${f.size}`);
+        throw new BackupError('RANGE_NOT_SATISFIABLE', `the range lies outside the ${f.size} bytes of the file`);
+      }
       reply.header('content-type', f.row.encrypted ? 'application/vnd.atc-backup' : f.row.format === 'tar.gz' ? 'application/gzip' : 'application/vnd.sqlite3');
       reply.header('content-disposition', `attachment; filename="${f.row.file}"`);
-      reply.header('content-length', String(f.size));
-      reply.header('x-checksum-sha256', String(f.row.sha256));
-      return reply.send(createReadStream(f.path));
+      if (!range) {
+        reply.header('content-length', String(f.size));
+        return reply.send(createReadStream(f.path));
+      }
+      reply.code(206);
+      reply.header('content-range', `bytes ${range.start}-${range.end}/${f.size}`);
+      reply.header('content-length', String(range.end - range.start + 1));
+      return reply.send(createReadStream(f.path, { start: range.start, end: range.end }));
     });
 
     api.post('/backups/:id/verify', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.verify', target, (_r, b) => ({ checksumOk: b?.checksumOk, integrity: b?.integrity })) }, ...write, schema: { params: Schemas.idParams } }, async (request) => {
@@ -148,10 +188,25 @@ export class BackupApi {
       return { backup: Views.backup(r.backup), ok: r.ok, detail: r.detail };
     });
 
-    api.post('/backups/:id/restore', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.restore', target, (r, b) => ({ live: Boolean(/** @type {any} */ (r.body)?.live), target: b?.target, safetyBackupId: b?.safetyBackupId })) }, ...admin, schema: { params: Schemas.idParams, body: Schemas.restore } }, async (request) => {
-      const b = /** @type {{ target?: string, overwrite?: boolean, live?: boolean, confirm?: string }} */ (request.body ?? {});
+    api.post('/backups/:id/restore', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.restore', target, (r, b) => ({ live: Boolean(/** @type {any} */ (r.body)?.live), target: b?.target, safetyBackupId: b?.safetyBackupId, ...(/** @type {any} */ (r.body)?.from === 'media' ? { from: 'media' } : {}), ...(/** @type {any} */ (r.body)?.force ? { force: true } : {}) })) }, ...admin, schema: { params: Schemas.idParams, body: Schemas.restore } }, async (request) => {
+      const b = /** @type {{ target?: string, overwrite?: boolean, live?: boolean, confirm?: string, force?: boolean, from?: 'local'|'media' }} */ (request.body ?? {});
       const r = await s.restore(backupOf(request).id, { ...b, by: request.apiKey.id });
-      return { backup: Views.backup(r.backup), live: r.live, target: r.target, size: r.size, sha256: r.sha256, safetyBackupId: r.safetyBackupId };
+      return { backup: Views.backup(r.backup), live: r.live, target: r.target, size: r.size, sha256: r.sha256, safetyBackupId: r.safetyBackupId, from: r.from };
+    });
+
+    api.post('/backups/:id/copy', { config: { audit: AuditClient.route('atc-backup.backup.copy', target, (r, b) => ({ source: s.store.get(/** @type {any} */ (r.params).id)?.source, status: b?.backup?.copy?.status })) }, ...admin, schema: { params: Schemas.idParams } }, async (request) => {
+      const row = await s.copy(backupOf(request).id);
+      return { backup: Views.backup(row) };
+    });
+
+    api.post('/reconcile', { config: { audit: AuditClient.route('atc-backup.copies.reconcile', () => ({ type: 'copies', id: 'atc-media' }), (_r, b) => ({ requeued: b?.requeued, orphans: b?.orphans })) }, ...admin }, async (request) => {
+      unscoped(request);
+      return s.reconcile();
+    });
+
+    api.post('/rekey', { config: { audit: AuditClient.route('atc-backup.keys.rekey', (_r, b) => ({ type: 'key', id: b?.keyId ?? '' }), (_r, b) => ({ reencrypted: b?.reencrypted, skipped: b?.skipped, failed: Array.isArray(b?.failed) ? b.failed.length : undefined, interrupted: b?.interrupted })) }, ...admin }, async (request) => {
+      unscoped(request);
+      return s.rekey();
     });
 
     api.delete('/backups/:id', { config: { audit: AuditClient.route('atc-backup.backup.delete', target, (r) => ({ source: /** @type {any} */ (r).backupSource })) }, ...admin, schema: { params: Schemas.idParams } }, async (request, reply) => {

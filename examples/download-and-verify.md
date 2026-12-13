@@ -11,6 +11,16 @@ sqlite3 auth.db 'PRAGMA integrity_check'
 
 The response is `application/vnd.sqlite3` as an attachment with `X-Checksum-SHA256`; the file is a complete database with no sidecar files.
 
+### Resuming an interrupted download
+
+Downloads answer `Accept-Ranges: bytes` and honour one `Range` range, so `curl -C -` resumes:
+
+```bash
+curl -s -C - -H "Authorization: Bearer $ADMIN" -o auth.db $BACKUP/v1/backups/bk_m1x2y3z4a1b2c3d4e5f60718/download
+```
+
+A range answers `206 Partial Content` with `Content-Range: bytes 1048576-4194303/4194304`; `X-Checksum-SHA256` is always the checksum of the whole file, so hash the joined file at the end. A range that starts past the end answers `416 RANGE_NOT_SATISFIABLE` with `Content-Range: bytes */4194304` (the file is already complete). Several ranges (`bytes=0-1,5-6`) get the whole file with `200`.
+
 Re-check a stored backup (for example after moving disks):
 
 ```bash
