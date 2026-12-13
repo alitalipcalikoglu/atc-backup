@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { resolve } from 'node:path';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 
@@ -61,7 +62,7 @@ export class Config {
       if (s.kind === 'tree' && [backupDir, restoreDir].some((d) => d === s.path || d.startsWith(`${s.path}/`))) throw new ConfigError(`${name} "${s.id}" contains BACKUP_DIR or RESTORE_DIR`);
     }
     return new Config({
-      port: r.integer('PORT', 3017, { min: 0, max: 65535 }),
+      port: r.port('PORT', 3017),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -120,26 +121,25 @@ export class Config {
 
   /** @param {EnvReader} r */
   static #parseMedia(r) {
-    const url = r.optional('MEDIA_URL').replace(/\/+$/, '');
+    const url = r.url('MEDIA_URL'); // https only, http with ALLOW_INSECURE_URLS=true (a local install)
     const apiKey = r.optional('MEDIA_API_KEY');
     if (!url && !apiKey) return null;
     if (!url || !apiKey) throw new ConfigError('MEDIA_URL and MEDIA_API_KEY must be set together');
-    if (!/^https?:\/\/[^\s]+$/.test(url)) throw new ConfigError('MEDIA_URL must be an absolute http(s) URL');
     return { url, apiKey, timeoutMs: r.integer('MEDIA_TIMEOUT_MS', 120_000, { min: 1_000 }) };
   }
 
   /**
-   * `id:secret:role[:source+source]`. The role (read or admin) is required; sources default to all.
+   * `id:secret[:role][:source+source]`. The platform roles (`read`, `write`, `readwrite` by default, `admin`);
+   * sources default to all.
    * @param {string} raw @param {Source[]} sources @returns {ApiKey[]}
    */
   static #parseApiKeys(raw, sources) {
     return parseApiKeys(raw, 'BACKUP_API_KEYS', {
-      roles: ['read', 'admin'],
+      roles: [...CoreApiKeyAuth.ROLES],
       scopePattern: Config.SOURCE_PATTERN,
       scopeValidate: (s) => sources.some((x) => x.id === s),
       scopeNoun: 'source',
       minSecretLength: Config.MIN_SECRET_LENGTH,
-      roleErrorMessage: () => 'must be read or admin',
     }).map(({ id, secret, role, scopes }) => ({ id, secret, role: /** @type {KeyRole} */ (role), sources: scopes }));
   }
 }

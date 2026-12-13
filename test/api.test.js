@@ -87,3 +87,20 @@ test('API: source-scoped keys see and touch only their sources', async (t) => {
   assert.equal(metrics.includes('source="logs"'), false);
   assert.equal(JSON.parse((await app.inject({ method: 'GET', url: '/v1/stats', headers: s })).body).sources, 1);
 });
+
+test('contract: write keys run, verify and drill; admin alone downloads, restores and deletes; 403 comes before 400', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const WRITE_KEY = 'w'.repeat(40);
+  const { app } = await buildApp(w.dir, { BACKUP_API_KEYS: `console:${ADMIN_KEY}:admin,dash:${READ_KEY}:read,runner:${WRITE_KEY}:write` });
+  t.after(() => app.close());
+  const run = await app.inject({ method: 'POST', url: '/v1/sources/app/backups', headers: bearer(WRITE_KEY) });
+  assert.equal(run.statusCode, 201, run.body);
+  const id = JSON.parse(run.body).backup.id;
+  assert.equal((await app.inject({ method: 'POST', url: `/v1/backups/${id}/verify`, headers: bearer(WRITE_KEY) })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: `/v1/backups/${id}`, headers: bearer(WRITE_KEY) })).statusCode, 403, 'a write key does not read');
+  assert.equal((await app.inject({ method: 'GET', url: `/v1/backups/${id}/download`, headers: bearer(WRITE_KEY) })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'DELETE', url: `/v1/backups/${id}`, headers: bearer(WRITE_KEY) })).statusCode, 403);
+  const denied = await app.inject({ method: 'POST', url: `/v1/backups/${id}/restore`, headers: bearer(WRITE_KEY), payload: { nonsense: true } });
+  assert.equal(denied.statusCode, 403, 'the role check runs before the invalid body is validated');
+});

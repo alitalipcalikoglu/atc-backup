@@ -4,11 +4,13 @@ import { BackupError } from '../domain/errors.js';
 /** @typedef {import('../types.js').ApiKey} ApiKey */
 
 /**
- * Bearer API keys with two roles and optional source scoping. `read` lists sources and backups;
- * `admin` also runs backups, downloads, verifies, restores and deletes them.
+ * Bearer API keys with the platform roles and optional source scoping. `read` lists sources and backups;
+ * `write` (and `readwrite`) also runs, verifies and drills backups; `admin` alone downloads, restores and
+ * deletes them: those hand out or replace the data itself. The guard runs as `preValidation`, so a key
+ * without the role gets 403 before the body is validated.
  */
 export class ApiKeyAuth {
-  static GRANTS = Object.freeze({ read: ['read', 'admin'], admin: ['admin'] });
+  static GRANTS = CoreApiKeyAuth.GRANTS;
 
   /** @param {ApiKey[]} apiKeys */
   constructor(apiKeys) {
@@ -19,7 +21,7 @@ export class ApiKeyAuth {
     return this.core.hook;
   }
 
-  /** @param {'read'|'admin'} need */
+  /** @param {'read'|'write'|'admin'} need */
   static require(need) {
     return CoreApiKeyAuth.require(need, {
       roleOf: (request) => /** @type {any} */ (request).apiKey?.role,

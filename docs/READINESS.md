@@ -16,11 +16,14 @@ service's newest verified snapshot (atc-stack README, "High availability").
 ## Persistence
 Own records in SQLite at `DB_PATH` (`./data/backup.db`; Docker `/data/backup.db`), WAL, one table
 `backups`. Backup files in `BACKUP_DIR/<source>/` (0700 folders, 0600 files), restores in
-`RESTORE_DIR`. Migrations by `user_version`, snapshot before upgrading, no down migrations.
+`RESTORE_DIR`. Migrations: one so far (the `backups` table), by `user_version`, snapshot before upgrading,
+no down migrations.
 
 ## Health / readiness
 `/health` no I/O. `/ready` database ping and a writable `BACKUP_DIR`, cached 10 s; the body names
-the schedule and whether media upload and live restores are enabled.
+the schedule and whether media upload and live restores are enabled. A failure answers `503 { status:
+'unavailable', error: 'a dependency is not ready' }` and logs the cause (never returned: the route needs no
+credentials).
 
 ## Graceful shutdown
 `SIGTERM`: the scheduler stops, HTTP drains, the backup or restore in progress finishes, audit flush,

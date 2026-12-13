@@ -89,8 +89,9 @@ export class BackupApi {
       errorResponseBuilder: (_request, context) => Object.assign(new Error(`rate limit exceeded, retry in ${context.after}`), { statusCode: 429, code: 'RATE_LIMITED' }),
     });
     const s = this.service;
-    const read = { preHandler: ApiKeyAuth.require('read') };
-    const admin = { preHandler: ApiKeyAuth.require('admin') };
+    const read = { preValidation: ApiKeyAuth.require('read') };
+    const write = { preValidation: ApiKeyAuth.require('write') };
+    const admin = { preValidation: ApiKeyAuth.require('admin') };
     const visible = (/** @type {FastifyRequest} */ r, /** @type {string} */ source) => !r.apiKey.sources || r.apiKey.sources.includes(source);
     const sourceOf = (/** @type {FastifyRequest} */ r) => { const id = /** @type {{ id: string }} */ (r.params).id; ApiKeyAuth.assertSource(r.apiKey, id); return id; };
     /** A backup the key may see; a scoped key gets 404 for others, so ids of foreign backups do not leak. */
@@ -110,7 +111,7 @@ export class BackupApi {
       return { source: Views.source(/** @type {any} */ ((await s.sources()).find((x) => x.id === id))) };
     });
 
-    api.post('/sources/:id/backups', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.create', (_r, b) => ({ type: 'backup', id: b?.backup?.id ?? '' }), (r, b) => ({ source: /** @type {any} */ (r.params).id, status: b?.backup?.status })) }, ...admin, schema: { params: Schemas.sourceParams } }, async (request, reply) => {
+    api.post('/sources/:id/backups', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.create', (_r, b) => ({ type: 'backup', id: b?.backup?.id ?? '' }), (r, b) => ({ source: /** @type {any} */ (r.params).id, status: b?.backup?.status })) }, ...write, schema: { params: Schemas.sourceParams } }, async (request, reply) => {
       const row = await s.run(sourceOf(request), { trigger: 'manual', by: request.apiKey.id });
       return reply.code(201).send({ backup: Views.backup(row) });
     });
@@ -137,12 +138,12 @@ export class BackupApi {
       return reply.send(createReadStream(f.path));
     });
 
-    api.post('/backups/:id/verify', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.verify', target, (_r, b) => ({ checksumOk: b?.checksumOk, integrity: b?.integrity })) }, ...admin, schema: { params: Schemas.idParams } }, async (request) => {
+    api.post('/backups/:id/verify', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.verify', target, (_r, b) => ({ checksumOk: b?.checksumOk, integrity: b?.integrity })) }, ...write, schema: { params: Schemas.idParams } }, async (request) => {
       const r = await s.verify(backupOf(request).id);
       return { backup: Views.backup(r.backup), checksumOk: r.checksumOk, integrity: r.integrity };
     });
 
-    api.post('/backups/:id/drill', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.drill', target, (_r, b) => ({ ok: b?.ok })) }, ...admin, schema: { params: Schemas.idParams } }, async (request) => {
+    api.post('/backups/:id/drill', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.drill', target, (_r, b) => ({ ok: b?.ok })) }, ...write, schema: { params: Schemas.idParams } }, async (request) => {
       const r = await s.drill(backupOf(request).id);
       return { backup: Views.backup(r.backup), ok: r.ok, detail: r.detail };
     });
@@ -178,7 +179,7 @@ export class BackupApi {
   /** @param {FastifyInstance} ops */
   #registerMetrics(ops) {
     ops.addHook('onRequest', this.auth.hook);
-    ops.get('/metrics', { logLevel: 'warn', preHandler: ApiKeyAuth.require('read') }, async (request, reply) => {
+    ops.get('/metrics', { logLevel: 'warn', preValidation: ApiKeyAuth.require('read') }, async (request, reply) => {
       const scope = request.apiKey.sources;
       const items = (await this.service.sources()).filter((x) => !scope || scope.includes(x.id));
       const label = (/** @type {string} */ v) => v.replace(/[\\"\n]/g, '\\$&');

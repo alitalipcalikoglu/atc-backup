@@ -18,7 +18,10 @@ test('Config: defaults, sources, roles and source scopes', () => {
 test('Config: rejects bad input', () => {
   const bad = (/** @type {Record<string,string>} */ o, /** @type {RegExp} */ re) => assert.throws(() => Config.fromEnv(testEnv('/w', o)), (e) => e instanceof ConfigError && re.test(e.message));
   bad({ BACKUP_API_KEYS: '' }, /BACKUP_API_KEYS is required/);
-  bad({ BACKUP_API_KEYS: `a:${'a'.repeat(40)}` }, /must be read or admin/);
+  bad({ BACKUP_API_KEYS: `a:${'a'.repeat(40)}:owner` }, /must be one of/);
+  assert.equal(Config.fromEnv(testEnv('/tmp/x', { BACKUP_API_KEYS: `a:${'a'.repeat(40)}` })).apiKeys[0].role, 'readwrite', 'the platform default role');
+  bad({ PORT: '0', ALLOW_EPHEMERAL_PORT: '' }, /ALLOW_EPHEMERAL_PORT/);
+  bad({ MEDIA_URL: 'http://media', MEDIA_API_KEY: 'k'.repeat(40), ALLOW_INSECURE_URLS: '' }, /ALLOW_INSECURE_URLS/);
   bad({ BACKUP_API_KEYS: `a:${'a'.repeat(40)}:admin:nope` }, /unknown source "nope"/);
   bad({ BACKUP_SOURCES: 'App=/x.db' }, /lowercase id/);
   bad({ BACKUP_SOURCES: 'a=/x.db,b=/x.db' }, /listed twice/);

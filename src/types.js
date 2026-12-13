@@ -2,7 +2,7 @@
  * Shared JSDoc typedefs for the backup service. No runtime exports.
  */
 
-/** @typedef {'read'|'admin'} KeyRole */
+/** @typedef {'read'|'write'|'readwrite'|'admin'} KeyRole */
 
 /**
  * @typedef {object} ApiKey

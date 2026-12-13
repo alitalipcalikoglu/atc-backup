@@ -34,16 +34,16 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET | `/health`, `/ready`, `/v1/info` | none | Probes, identity |
 | GET | `/metrics` | read | Prometheus text (only the key's sources) |
 | GET | `/v1/sources`, `/v1/sources/:id` | read | Sources with their newest backup and next due time |
-| POST | `/v1/sources/:id/backups` | admin | Back up now; waits, returns the record (`ok` or `failed`) |
+| POST | `/v1/sources/:id/backups` | write | Back up now; waits, returns the record (`ok` or `failed`) |
 | GET | `/v1/backups` | read | Newest first; `source`, `status`, `limit`, `cursor` |
 | GET / DELETE | `/v1/backups/:id` | read / admin | One backup; delete it and its file |
 | GET | `/v1/backups/:id/download` | admin | The file, with `X-Checksum-SHA256` |
-| POST | `/v1/backups/:id/verify` | admin | Re-hash and integrity check |
-| POST | `/v1/backups/:id/drill` | admin | Restore drill: unpack into a scratch place and read it back |
+| POST | `/v1/backups/:id/verify` | write | Re-hash and integrity check |
+| POST | `/v1/backups/:id/drill` | write | Restore drill: unpack into a scratch place and read it back |
 | POST | `/v1/backups/:id/restore` | admin | `{ target, overwrite }` or `{ live: true, confirm }` |
 | GET | `/v1/stats` | read | Totals, failing and stale sources |
 
-Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT` (400), `FORBIDDEN`, `LIVE_RESTORE_DISABLED` (403), `SOURCE_NOT_FOUND`, `BACKUP_NOT_FOUND` (404), `BUSY`, `INVALID_STATE`, `TARGET_EXISTS`, `CHECKSUM_MISMATCH` (409), `RATE_LIMITED` (429). Full contract: [openapi.yaml](openapi.yaml).
+Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT` (400); `UNAUTHORIZED` (401); `FORBIDDEN`, `LIVE_RESTORE_DISABLED` (403); `SOURCE_NOT_FOUND`, `BACKUP_NOT_FOUND`, `NOT_FOUND` (404); `BUSY`, `SOURCE_MISSING`, `INVALID_STATE`, `TARGET_EXISTS`, `CHECKSUM_MISMATCH`, `INTEGRITY_FAILED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED` (429); `MEDIA_ERROR` (502). Full contract: [openapi.yaml](openapi.yaml).
 
 ## Conventions
 
@@ -59,7 +59,7 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT`, `HOST` | `3017`, `0.0.0.0` | Listen address |
-| `BACKUP_API_KEYS` | required | `id:secret:role[:source+source]`; role `read` or `admin` |
+| `BACKUP_API_KEYS` | required | `id:secret[:role][:source+source]`; the platform roles `read`, `write`, `readwrite` (default), `admin`: `write` runs, verifies and drills, `admin` alone downloads, restores and deletes. A key without the role gets `403 FORBIDDEN` before the body is validated |
 | `BACKUP_SOURCES` | empty | `id=path,…`; relative paths resolve against the working directory |
 | `BACKUP_TREES` | empty | `id=path,…` for files and directories (packed as tar.gz; needs `tar` on the host) |
 | `BACKUP_ENCRYPTION_KEY` | empty | 64 hex characters; backups are encrypted at rest when set. Keep the key outside the backup volume: without it the files cannot be opened |
@@ -69,11 +69,16 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 | `RETENTION_COUNT`, `RETENTION_DAYS` | `14`, `30` | Kept per source; `0` days = no age limit |
 | `TICK_MS`, `PAGES_PER_STEP` | `60000`, `100000` | Scheduler check interval; SQLite pages per backup step |
 | `ALLOW_LIVE_RESTORE` | `false` | Allow replacing a source's live file |
-| `MEDIA_URL`, `MEDIA_API_KEY`, `MEDIA_TIMEOUT_MS` | empty, empty, `120000` | Upload each backup to atc-media (both or neither); a failed upload is retried on later scheduler ticks, up to 3 times per process |
+| `MEDIA_URL`, `MEDIA_API_KEY`, `MEDIA_TIMEOUT_MS` | empty, empty, `120000` | Upload each backup to atc-media (both or neither; `https` only, `http` with `ALLOW_INSECURE_URLS=true` for a local install); a failed upload is retried on later scheduler ticks, up to 3 times per process |
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/backup.db`, –, `16384`, `600` | |
 | `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
+
+## Breaking changes
+
+- 1.34: API keys use the platform roles `read`, `write`, `readwrite` (default when the role is omitted; a key without a role was rejected before) and `admin`. Running, verifying and drilling a backup now need `write`; downloading, restoring and deleting still need `admin`. Existing `read` and `admin` keys keep working unchanged.
+- 1.34: `MEDIA_URL` and `WEBHOOK_OUT_URL` must be `https`; set `ALLOW_INSECURE_URLS=true` for a local `http` install. `PORT=0` is refused unless `ALLOW_EPHEMERAL_PORT=true` (tests only).
 
 ## Security notes
 

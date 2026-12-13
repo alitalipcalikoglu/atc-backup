@@ -39,7 +39,7 @@ export function workspace() {
 /** @param {string} dir @param {Record<string, string>} [overrides] */
 export function testEnv(dir, overrides = {}) {
   return {
-    PORT: '0', LOG_LEVEL: 'silent', DB_PATH: ':memory:',
+    PORT: '0', ALLOW_EPHEMERAL_PORT: 'true', ALLOW_INSECURE_URLS: 'true', LOG_LEVEL: 'silent', DB_PATH: ':memory:',
     BACKUP_DIR: join(dir, 'backups'), RESTORE_DIR: join(dir, 'restores'),
     BACKUP_SOURCES: `app=${join(dir, 'app.db')},logs=${join(dir, 'logs.db')},gone=${join(dir, 'missing.db')}`,
     BACKUP_API_KEYS: `console:${ADMIN_KEY}:admin,dash:${READ_KEY}:read,ops:${SCOPED_KEY}:admin:app`,
