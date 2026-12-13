@@ -19,6 +19,7 @@ export class BackupStore {
       delete: raw.prepare('DELETE FROM backups WHERE id = ?'),
       running: raw.prepare('SELECT * FROM backups WHERE status = \'running\''),
       okOf: raw.prepare('SELECT * FROM backups WHERE source = ? AND status = \'ok\' ORDER BY started_at DESC, id DESC'),
+      uploadPending: raw.prepare('SELECT * FROM backups WHERE status = \'ok\' AND media_id IS NULL AND media_error IS NOT NULL ORDER BY started_at DESC LIMIT ?'),
       failedOf: raw.prepare('SELECT id FROM backups WHERE source = ? AND status = \'failed\' ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?'),
       summary: raw.prepare(`SELECT source,
           MAX(started_at) AS last_at,
@@ -70,6 +71,9 @@ export class BackupStore {
 
   /** Successful backups of one source, newest first. @param {string} source @returns {BackupRow[]} */
   okOf(source) { return /** @type {any} */ (this.stmt.okOf.all(source)); }
+
+  /** Successful backups whose copy to atc-media failed, newest first. @param {number} limit @returns {BackupRow[]} */
+  uploadPending(limit) { return /** @type {any} */ (this.stmt.uploadPending.all(limit)); }
 
   /** Ids of failed rows of a source beyond the newest `keep`. @param {string} source @param {number} keep @returns {string[]} */
   failedBeyond(source, keep) { return this.stmt.failedOf.all(source, keep).map((r) => String(r.id)); }

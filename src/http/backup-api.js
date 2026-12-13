@@ -162,10 +162,9 @@ export class BackupApi {
 
     api.get('/stats', read, async (request) => {
       const items = (await s.sources()).filter((x) => visible(request, x.id));
-      const every = this.config.schedule.intervalMin * 60_000;
       const now = s.now();
       // Stale: no good backup within two intervals (or ever, when scheduled).
-      const stale = items.filter((x) => every && (x.lastOkAt === null || now - x.lastOkAt > 2 * every)).map((x) => x.id);
+      const stale = items.filter((x) => s.isStale(x.lastOkAt, now)).map((x) => x.id);
       return {
         sources: items.length, backups: items.reduce((a, x) => a + x.okCount, 0), bytes: items.reduce((a, x) => a + x.bytes, 0),
         failing: items.filter((x) => x.last?.status === 'failed').map((x) => x.id), stale, running: items.filter((x) => x.running).map((x) => x.id),

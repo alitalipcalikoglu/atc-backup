@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { finished } from 'node:stream/promises';
+import { pipeline } from 'node:stream/promises';
 
 /**
  * Encryption of stored backups with AES-256-GCM. File layout: `ATCBK1\n` (7 bytes), a random 12-byte IV,
@@ -32,11 +32,11 @@ export class Cipher {
     const cipher = createCipheriv('aes-256-gcm', this.key, iv);
     const out = createWriteStream(dest, { mode: 0o600 });
     out.write(Buffer.concat([Cipher.MAGIC, iv]));
-    const input = createReadStream(src);
-    input.pipe(cipher).pipe(out, { end: false });
-    await finished(cipher);
-    out.end(cipher.getAuthTag());
-    await finished(out);
+    // pipeline(): a read error on `src` fails the whole chain instead of leaving the cipher waiting forever.
+    await pipeline(createReadStream(src), cipher, async function* (chunks) {
+      for await (const chunk of chunks) yield chunk;
+      yield cipher.getAuthTag(); // the readable side has ended, so final() has run
+    }, out);
   }
 
   /** @param {string} src @param {string} dest @returns {Promise<void>} */
@@ -54,8 +54,7 @@ export class Cipher {
       decipher.setAuthTag(tag);
       const out = createWriteStream(dest, { mode: 0o600 });
       const input = createReadStream(src, { start: head.length, end: size - Cipher.TAG - 1 });
-      input.pipe(decipher).pipe(out);
-      await Promise.all([finished(out), finished(decipher)]).catch(() => { throw new Error('decryption failed: wrong key or the file was changed'); });
+      await pipeline(input, decipher, out).catch(() => { throw new Error('decryption failed: wrong key or the file was changed'); });
     } finally {
       await fh.close();
     }

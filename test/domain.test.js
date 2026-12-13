@@ -196,3 +196,78 @@ test('events: completed and failed backups are published; stale after two silent
   service.checkStale();
   assert.equal(out.length, 3);
 });
+
+test('retention: safety copies are kept apart from RETENTION_COUNT, newest three only', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const clock = manualClock();
+  const { service, store } = testService(w.dir, { RETENTION_COUNT: '2', RETENTION_DAYS: '0' }, { now: clock.now });
+  const run = async (/** @type {any} */ trigger) => { const r = await service.run('app', { trigger, by: 'x' }); clock.advance(60_000); return r.id; };
+  const r1 = await run('manual'); const r2 = await run('manual');
+  const s1 = await run('pre-restore');
+  const r3 = await run('schedule');
+  assert.deepEqual(store.okOf('app').map((r) => r.id), [r3, s1, r2], 'two scheduled backups survive beside the safety copy');
+  const s2 = await run('pre-restore'); const s3 = await run('pre-restore'); const s4 = await run('pre-restore');
+  const r4 = await run('schedule');
+  assert.deepEqual(store.okOf('app').map((r) => r.id), [r4, s4, s3, s2, r3], 'the oldest safety copy went with the fourth; r1 is long gone');
+  assert.equal(store.okOf('app').some((r) => r.id === r1 || r.id === s1), false);
+});
+
+test('run: a failed insert does not leave the source busy; recover sweeps every scratch file; stale is one rule', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const clock = manualClock();
+  const { service, store, config } = testService(w.dir, { BACKUP_INTERVAL_MIN: '10' }, { now: clock.now });
+  const insert = store.insert.bind(store);
+  store.insert = () => { throw new Error('disk full'); };
+  assert.throws(() => service.run('app', { trigger: 'manual', by: 'x' }), /disk full/);
+  store.insert = insert;
+  assert.equal((await service.run('app', { trigger: 'manual', by: 'x' })).status, 'ok', 'the source was not left busy');
+
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(config.restoreDir, { recursive: true });
+  writeFileSync(join(config.restoreDir, '.plain-abcdef012345'), 'x');
+  mkdirSync(join(config.restoreDir, '.drill-abcdef'));
+  writeFileSync(join(config.restoreDir, 'out.db.restore-0123456789ab'), 'x');
+  writeFileSync(join(config.restoreDir, 'keep.db'), 'x');
+  writeFileSync(join(w.dir, 'app.db.restore-0123456789ab'), 'x');
+  writeFileSync(join(w.dir, 'app.db.restore-not-ours'), 'x');
+  await service.recover();
+  assert.deepEqual(readdirSync(config.restoreDir).sort(), ['keep.db']);
+  assert.deepEqual([existsSync(join(w.dir, 'app.db.restore-0123456789ab')), existsSync(join(w.dir, 'app.db.restore-not-ours')), existsSync(join(w.dir, 'app.db'))], [false, true, true]);
+
+  assert.equal(service.isStale(null), false, 'never backed up: counts from the service start');
+  clock.advance(2 * 10 * 60_000);
+  assert.equal(service.isStale(null), true);
+  assert.equal(service.isStale(clock.now() - 10 * 60_000), false);
+  assert.equal(service.isStale(clock.now() - 20 * 60_000), true);
+});
+
+test('media: a failed upload is retried on later ticks, at most three times; restore reports the plaintext size', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  let fail = true;
+  let ups = 0;
+  const media = { upload: async () => { ups++; if (fail) throw new Error('503'); return { id: `m${ups}`, size: 1 }; }, delete: async () => {} };
+  const { service, store } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: 'ab'.repeat(32), BACKUP_INTERVAL_MIN: '0' }, { media });
+  const b = await service.run('app', { trigger: 'manual', by: 'x' });
+  assert.deepEqual([b.media_id, b.media_error, ups], [null, '503', 1]);
+  await service.retryUploads(); await service.retryUploads();
+  assert.equal(ups, 3);
+  fail = false;
+  await service.retryUploads();
+  assert.deepEqual([ups, store.get(b.id)?.media_id], [4, 'm4']);
+  await service.retryUploads();
+  assert.equal(ups, 4, 'nothing pending any more');
+  const c = await service.run('app', { trigger: 'manual', by: 'x' });
+  fail = true;
+  const d = await service.run('app', { trigger: 'manual', by: 'x' });
+  for (let i = 0; i < 6; i++) await service.retryUploads();
+  assert.deepEqual([c.media_id !== null, store.get(d.id)?.media_id, ups], [true, null, 5 + 1 + BackupService.UPLOAD_RETRIES], 'bounded');
+
+  const { statSync } = await import('node:fs');
+  const r = await service.restore(b.id, { target: 'plain.db', by: 'x' });
+  const written = statSync(join(service.config.restoreDir, 'plain.db')).size;
+  assert.equal(r.size, written, 'the size of the written copy');
+  assert.notEqual(r.size, Number(b.size), 'the encrypted file is larger');
+});

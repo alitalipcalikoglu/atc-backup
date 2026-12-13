@@ -160,3 +160,23 @@ test('decrypt CLI: turns a stored encrypted backup back into a database with the
   assert.match(/** @type {any} */ (await run({ BACKUP_ENCRYPTION_KEY: 'cd'.repeat(32) }, [service.pathOf(row), join(w.dir, 'x.db')])).stderr, /wrong key/);
   assert.equal(/** @type {any} */ (await run({ BACKUP_ENCRYPTION_KEY: '' }, [service.pathOf(row), out])).code, 2);
 });
+
+test('Cipher: a source that cannot be read fails the encryption instead of hanging', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const hang = new Promise((_r, reject) => setTimeout(() => reject(new Error('encrypt hung')), 3_000).unref());
+  await assert.rejects(Promise.race([Cipher.fromHex(KEY).encrypt(join(w.dir, 'missing'), join(w.dir, 'enc')), hang]), /ENOENT/);
+});
+
+test('Archive: entries are counted while tar lists them, so a large tree is not capped by a buffer', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const { Archive } = await import('../src/archive.js');
+  const tree = join(w.dir, 'tree');
+  mkdirSync(tree);
+  for (let i = 0; i < 1_500; i++) writeFileSync(join(tree, `file-with-a-reasonably-long-name-${i}.txt`), 'x');
+  await Archive.create(tree, join(w.dir, 'tree.tar.gz'));
+  assert.equal(await Archive.entries(join(w.dir, 'tree.tar.gz')), 1_501);
+  writeFileSync(join(w.dir, 'bad.tar.gz'), 'not gzip');
+  await assert.rejects(Archive.check(join(w.dir, 'bad.tar.gz')), /tar failed/);
+});

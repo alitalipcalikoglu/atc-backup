@@ -62,7 +62,7 @@ test('API: run, list, get, download with checksum, verify, restore, delete', asy
   assert.equal((await app.inject({ method: 'POST', url: `/v1/backups/${b.id}/restore`, headers: a, payload: { target: 'x.db', extra: 1 } })).statusCode, 400);
 
   const stats = JSON.parse((await app.inject({ method: 'GET', url: '/v1/stats', headers: bearer(READ_KEY) })).body);
-  assert.deepEqual([stats.sources, stats.backups, stats.failing, stats.stale, stats.media], [3, 1, ['gone'], ['logs', 'gone'], false]);
+  assert.deepEqual([stats.sources, stats.backups, stats.failing, stats.stale, stats.media], [3, 1, ['gone'], [], false], 'never backed up counts from the service start, the same rule as the stale event');
   assert.equal((await app.inject({ method: 'DELETE', url: `/v1/backups/${b.id}`, headers: a })).statusCode, 204);
   assert.equal((await app.inject({ method: 'GET', url: `/v1/backups/${b.id}`, headers: a })).statusCode, 404);
 });

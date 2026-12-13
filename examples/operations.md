@@ -11,7 +11,7 @@ bk $BACKUP/v1/stats
   "intervalMin": 360, "retentionCount": 14, "retentionDays": 30, "media": false, "liveRestore": false }
 ```
 
-`failing`: the newest attempt failed. `stale`: no good backup within two intervals. Alert on either.
+`failing`: the newest attempt failed. `stale`: no good backup within two intervals (a source that never succeeded counts from the service start, the same rule as the `ops.backup.stale` event). Alert on either.
 
 Metrics (`read` key): `backup_last_success_timestamp_seconds{source}`, `backup_last_ok{source}`, `backup_stored{source}`, `backup_stored_bytes{source}`. A useful alert: `time() - backup_last_success_timestamp_seconds > 2 * 6 * 3600`.
 

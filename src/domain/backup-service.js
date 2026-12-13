@@ -23,6 +23,10 @@ import { BackupError } from './errors.js';
 export class BackupService {
   static NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
   static FAILED_KEPT = 50;
+  /** Safety copies (`pre-restore`) kept per source; they do not count against RETENTION_COUNT. */
+  static SAFETY_KEPT = 3;
+  /** Further attempts, on later scheduler ticks, to copy a backup to atc-media after a failed upload (per process). */
+  static UPLOAD_RETRIES = 3;
 
   /**
    * @param {object} deps
@@ -41,6 +45,8 @@ export class BackupService {
     this.cipher = config.encryptionKey ? Cipher.fromHex(config.encryptionKey) : null;
     /** @type {Map<string, number>} */
     this.staleSent = new Map();
+    /** @type {Map<string, number>} backup id -> upload retries made */
+    this.uploadAttempts = new Map();
     this.startedAt = now();
     this.now = now;
     this.logger = logger;
@@ -105,9 +111,10 @@ export class BackupService {
   run(sourceId, { trigger, by }) {
     const source = this.source(sourceId);
     if (this.busy.has(source.id)) throw new BackupError('BUSY', `a backup of "${source.id}" is already running`);
-    this.busy.add(source.id);
     const id = BackupService.#id(this.now());
+    // The row goes in before the source is marked busy: a failed insert must not leave it busy until a restart.
     this.store.insert(id, source.id, trigger, by, this.now());
+    this.busy.add(source.id);
     return this.#serial(async () => {
       try {
         const row = await this.#backupInto(source, id);
@@ -268,8 +275,10 @@ export class BackupService {
         else await BackupService.#privateDir(this.config.restoreDir);
         const tmp = `${dest}.restore-${randomBytes(6).toString('hex')}`;
         let plainSha = /** @type {string} */ (row.sha256);
+        let plainSize = Number(row.size);
         try {
           await this.#withPlain(row, async (plain) => {
+            plainSize = (await stat(plain)).size; // the written copy, not the encrypted file
             if (row.format === 'tar.gz') {
               await mkdir(tmp, { mode: 0o700 });
               await Archive.extract(plain, tmp);
@@ -292,7 +301,7 @@ export class BackupService {
         } finally {
           await rm(tmp, { recursive: true, force: true });
         }
-        return { backup: this.get(row.id), live: Boolean(source), target: source ? source.id : /** @type {string} */ (o.target), size: Number(row.size), sha256: plainSha, safetyBackupId };
+        return { backup: this.get(row.id), live: Boolean(source), target: source ? source.id : /** @type {string} */ (o.target), size: plainSize, sha256: plainSha, safetyBackupId };
       } finally {
         if (source) this.busy.delete(source.id);
       }
@@ -322,7 +331,30 @@ export class BackupService {
       }
     }
     this.checkStale();
+    await this.retryUploads();
     await this.#drillDue();
+  }
+
+  /** Copies a backup to atc-media again after a failed upload, on later ticks, at most UPLOAD_RETRIES times per process. */
+  async retryUploads() {
+    if (!this.media) return;
+    for (const row of this.store.uploadPending(20)) {
+      if (this.stopping.signal.aborted) return;
+      const made = this.uploadAttempts.get(row.id) ?? 0;
+      if (made >= BackupService.UPLOAD_RETRIES) continue;
+      this.uploadAttempts.set(row.id, made + 1);
+      await this.#upload(row.id);
+    }
+  }
+
+  /**
+   * True when a source has had no successful backup for two intervals; a source that never succeeded
+   * counts from the service start. The one definition behind `/v1/stats` and `ops.backup.stale`.
+   * @param {number|null} lastOkAt @param {number} [now]
+   */
+  isStale(lastOkAt, now = this.now()) {
+    const every = this.config.schedule.intervalMin * 60_000;
+    return every > 0 && now - (lastOkAt ?? this.startedAt) >= 2 * every;
   }
 
   /** Restore drill of the newest backup of each source whose last drill is older than DRILL_INTERVAL_HOURS. Never throws. */
@@ -354,21 +386,33 @@ export class BackupService {
     const sums = this.store.summary();
     for (const s of this.config.sources) {
       const lastOk = sums.get(s.id)?.lastOkAt ?? this.startedAt;
-      if (now - lastOk < 2 * every || now - (this.staleSent.get(s.id) ?? 0) < every) continue;
+      if (!this.isStale(lastOk, now) || now - (this.staleSent.get(s.id) ?? 0) < every) continue;
       this.staleSent.set(s.id, now);
       this.publisher.publish('ops.backup.stale', { source: s.id, lastOkAt: sums.get(s.id)?.lastOkAt ?? null, ageSec: Math.floor((now - lastOk) / 1000) });
     }
   }
 
-  /** On start: rows left `running` by a crash become `failed`, their partial files go. */
+  /**
+   * On start: rows left `running` by a crash become `failed`; partial backup files, decrypted scratch
+   * copies (`.plain-*`), drill directories (`.drill-*`) and half-written restore targets (`*.restore-*`)
+   * left by an interrupted operation go.
+   */
   async recover() {
     for (const row of this.store.running()) this.store.finishFailed(row.id, 'interrupted by a restart', this.now());
-    for (const s of this.config.sources) {
-      const dir = join(this.config.backupDir, s.id);
+    /** @param {string} dir @param {(name: string) => boolean} match */
+    const sweep = async (dir, match) => {
       const names = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
-      await Promise.all(names.filter((n) => n.startsWith('.') && n.includes('.partial')).map((n) => rm(join(dir, n), { force: true })));
+      await Promise.all(names.filter(match).map((n) => rm(join(dir, n), { recursive: true, force: true })));
+    };
+    for (const s of this.config.sources) {
+      await sweep(join(this.config.backupDir, s.id), (n) => n.startsWith('.') && n.includes('.partial'));
+      await sweep(dirname(s.path), (n) => BackupService.RESTORE_SCRATCH.test(n) && n.startsWith(`${basename(s.path)}.restore-`));
     }
+    await sweep(this.config.restoreDir, (n) => /^\.(plain|drill)-/.test(n) || BackupService.RESTORE_SCRATCH.test(n));
   }
+
+  /** Name of a restore target still being written: `<target>.restore-<12 hex>`. */
+  static RESTORE_SCRATCH = /\.restore-[0-9a-f]{12}$/;
 
   /** Resolves when the operation in progress (if any) has finished. */
   idle() {
@@ -460,12 +504,16 @@ export class BackupService {
     return this.get(id);
   }
 
-  /** Keep the newest RETENTION_COUNT successful backups, drop older than RETENTION_DAYS (never the newest). @param {string} source */
+  /** Keep the newest RETENTION_COUNT successful backups, drop older than RETENTION_DAYS (never the newest); the newest SAFETY_KEPT safety copies apart. @param {string} source */
   async #prune(source) {
     const { retentionCount, retentionDays } = this.config.schedule;
     const cutoff = retentionDays ? this.now() - retentionDays * 86_400_000 : -Infinity;
     const ok = this.store.okOf(source);
-    for (const [i, row] of ok.entries()) if (i > 0 && (i >= retentionCount || row.started_at < cutoff)) await this.#remove(row);
+    // Safety copies taken before a live restore are kept apart, so they never evict the scheduled backups.
+    const regular = ok.filter((r) => r.trigger !== 'pre-restore');
+    const safety = ok.filter((r) => r.trigger === 'pre-restore');
+    for (const [i, row] of regular.entries()) if (i > 0 && (i >= retentionCount || row.started_at < cutoff)) await this.#remove(row);
+    for (const [i, row] of safety.entries()) if (i >= BackupService.SAFETY_KEPT || row.started_at < cutoff) await this.#remove(row);
     for (const id of this.store.failedBeyond(source, BackupService.FAILED_KEPT)) this.store.delete(id);
   }
 
@@ -477,6 +525,7 @@ export class BackupService {
       const type = row.encrypted ? 'application/vnd.atc-backup' : row.format === 'tar.gz' ? 'application/gzip' : 'application/vnd.sqlite3';
       const f = await this.media.upload(this.pathOf(row), /** @type {string} */ (row.file), type, this.stopping.signal);
       this.store.setMedia(id, f.id, null);
+      this.uploadAttempts.delete(id);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.store.setMedia(id, null, message);
