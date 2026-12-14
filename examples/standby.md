@@ -9,8 +9,7 @@ On the standby host, with the services **stopped** (they must not run while thei
 ```bash
 export PRIMARY_BACKUP_URL=https://backup.primary.internal:3017
 export PRIMARY_BACKUP_API_KEY=<an admin key of the primary, scoped to the sources it copies>
-export BACKUP_ENCRYPTION_KEY=<the primary's key, only when backups are encrypted>
-export BACKUP_KEYS=<id:hex,... the primary's key ring, after a key rotation>   # the snapshot's keyId picks the key
+export BACKUP_KEYS=<id:hex,... the primary's key ring, only when backups are encrypted>   # the snapshot's keyId picks the key
 
 npm run standby -- atc-auth /srv/atc-auth/data/auth.db
 # atc-auth: pulled backup bk_mv8q2b1k9c4e7a0d3f6b2e81 (sha256 9f2c…) -> /srv/atc-auth/data/auth.db

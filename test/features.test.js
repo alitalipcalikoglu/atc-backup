@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Cipher } from '../src/crypto/cipher.js';
 import { BackupService } from '../src/domain/backup-service.js';
+import { SqliteCheck } from '../src/domain/sqlite-check.js';
 import { manualClock, testService, workspace } from './helpers.js';
 
 const KEY = 'ab'.repeat(32);
@@ -64,7 +65,7 @@ test('encryption: stored files are AES-GCM encrypted, verify and restore decrypt
   const w = workspace();
   t.after(w.cleanup);
   const tree = makeTree(w.dir);
-  const { service } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: KEY, BACKUP_TREES: `blobs=${tree}` });
+  const { service } = testService(w.dir, { BACKUP_KEYS: `default:${KEY}`, BACKUP_TREES: `blobs=${tree}` });
   const db = await service.run('app', { trigger: 'manual', by: 'console' });
   assert.equal(db.status, 'ok', db.error ?? '');
   assert.deepEqual([db.encrypted, db.format, /\.db\.enc$/.test(String(db.file))], [1, 'sqlite', true]);
@@ -83,7 +84,7 @@ test('encryption: stored files are AES-GCM encrypted, verify and restore decrypt
   for (const dir of [join(w.dir, 'backups', 'app'), join(w.dir, 'backups', 'blobs'), join(w.dir, 'restores')]) {
     assert.equal(readdirSync(dir).some((n) => n.includes('plain') || n.includes('partial')), false, `${dir} has no plain or partial leftovers`);
   }
-  const other = testService(w.dir, { BACKUP_ENCRYPTION_KEY: 'cd'.repeat(32) });
+  const other = testService(w.dir, { BACKUP_KEYS: `default:${'cd'.repeat(32)}` });
   other.store.insert('bk_x', 'app', 'manual', 'x', 1);
   other.store.finishOk('bk_x', { file: db.file ?? '', size: Number(db.size), sha256: db.sha256 ?? '', pages: null, format: 'sqlite', keyId: 'default' }, 2);
   assert.match(String((await other.service.verify('bk_x')).integrity), /wrong key/);
@@ -134,31 +135,62 @@ test('drill schedule: the newest backup of a source is drilled once per DRILL_IN
   assert.equal(off.store.lastDrilled('logs'), null, 'drills can be switched off');
 });
 
-test('BackupService.tableCounts quotes odd table names', (t) => {
+test('SqliteCheck.tableCounts quotes odd table names', async (t) => {
   const w = workspace();
   t.after(w.cleanup);
   const p = join(w.dir, 'odd.db');
   const db = new DatabaseSync(p);
   db.exec('CREATE TABLE "we""ird" (a); INSERT INTO "we""ird" VALUES (1), (2)');
   db.close();
-  assert.deepEqual(BackupService.tableCounts(p), { 'we"ird': 2 });
+  assert.deepEqual(await SqliteCheck.tableCounts(p), { 'we"ird': 2 });
   assert.equal(existsSync(p), true);
+});
+
+test('regression: SqliteCheck runs off the event loop, stops on abort and at its time limit', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const p = join(w.dir, 'big.db');
+  const db = new DatabaseSync(p);
+  db.exec('CREATE TABLE t (v TEXT); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) INSERT INTO t SELECT hex(randomblob(64)) FROM c; CREATE INDEX t_v ON t (v)');
+  db.close();
+  assert.equal(await SqliteCheck.integrity(p, { readOnly: true }), 'ok');
+  assert.equal(await SqliteCheck.integrity(join(w.dir, 'nope', 'x.db'), { readOnly: true }) === 'ok', false, 'an open failure is reported, not thrown');
+  let ticks = 0;
+  const iv = setInterval(() => { ticks += 1; }, 1);
+  const ac = new AbortController();
+  const started = performance.now();
+  const pending = SqliteCheck.integrity(p, { readOnly: true, signal: ac.signal });
+  setTimeout(() => ac.abort(new Error('stopping')), 5);
+  await assert.rejects(pending, /stopping/);
+  clearInterval(iv);
+  assert.ok(performance.now() - started < 2_000, 'abort returns at once');
+  assert.ok(ticks > 0, 'the event loop kept running');
+  await assert.rejects(SqliteCheck.integrity(p, { readOnly: true, signal: AbortSignal.abort(new Error('already')) }), /already/);
+  await assert.rejects(SqliteCheck.tableCounts(p, { timeoutMs: 1 }), /CHECK_TIMEOUT_MS/);
 });
 
 test('decrypt CLI: turns a stored encrypted backup back into a database with the key from the environment', async (t) => {
   const { execFile } = await import('node:child_process');
   const w = workspace();
   t.after(w.cleanup);
-  const { service } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: KEY });
+  const { service } = testService(w.dir, { BACKUP_KEYS: `default:${KEY}` });
   const row = await service.run('app', { trigger: 'manual', by: 'console' });
   const run = (/** @type {Record<string, string>} */ env, /** @type {string[]} */ args) => new Promise((resolve) => {
     execFile(process.execPath, ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, '..', 'src', 'decrypt-cli.js'), ...args], { env: { ...process.env, ...env } }, (err, stdout, stderr) => resolve({ code: err ? Number(err.code) : 0, stdout, stderr }));
   });
   const out = join(w.dir, 'plain.db');
-  assert.equal(/** @type {any} */ (await run({ BACKUP_ENCRYPTION_KEY: KEY }, [service.pathOf(row), out])).code, 0);
-  assert.equal(BackupService.integrity(out, true), 'ok');
-  assert.match(/** @type {any} */ (await run({ BACKUP_ENCRYPTION_KEY: 'cd'.repeat(32) }, [service.pathOf(row), join(w.dir, 'x.db')])).stderr, /wrong key/);
-  assert.equal(/** @type {any} */ (await run({ BACKUP_ENCRYPTION_KEY: '' }, [service.pathOf(row), out])).code, 2);
+  assert.equal(/** @type {any} */ (await run({ BACKUP_KEYS: `default:${KEY}` }, [service.pathOf(row), out])).code, 0);
+  assert.equal(await SqliteCheck.integrity(out, { readOnly: true }), 'ok');
+  assert.match(/** @type {any} */ (await run({ BACKUP_KEYS: `default:${'cd'.repeat(32)}` }, [service.pathOf(row), join(w.dir, 'x.db')])).stderr, /wrong key/);
+  assert.equal(/** @type {any} */ (await run({ BACKUP_KEYS: '' }, [service.pathOf(row), out])).code, 2);
+  // Several keys: every one is tried unless BACKUP_KEY_ID picks one; the removed single-key variable is not read.
+  const out2 = join(w.dir, 'plain2.db');
+  assert.equal(/** @type {any} */ (await run({ BACKUP_KEYS: `old:${'cd'.repeat(32)},default:${KEY}` }, [service.pathOf(row), out2])).code, 0);
+  assert.equal(await SqliteCheck.integrity(out2, { readOnly: true }), 'ok');
+  assert.equal(/** @type {any} */ (await run({ BACKUP_KEYS: `old:${'cd'.repeat(32)},default:${KEY}`, BACKUP_KEY_ID: 'old' }, [service.pathOf(row), join(w.dir, 'y.db')])).code, 1);
+  assert.equal(existsSync(join(w.dir, 'y.db')), false, 'a failed decryption leaves no output');
+  assert.equal(/** @type {any} */ (await run({ BACKUP_KEYS: `default:${KEY}`, BACKUP_KEY_ID: 'nope' }, [service.pathOf(row), join(w.dir, 'z.db')])).code, 2);
+  assert.equal(/** @type {any} */ (await run({ BACKUP_KEYS: '', BACKUP_ENCRYPTION_KEY: KEY }, [service.pathOf(row), join(w.dir, 'z.db')])).code, 2);
 });
 
 test('Cipher: a source that cannot be read fails the encryption instead of hanging', async (t) => {

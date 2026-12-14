@@ -6,6 +6,7 @@ import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 import { Archive } from '../archive.js';
 import { KeyRing } from '../crypto/key-ring.js';
+import { SqliteCheck } from './sqlite-check.js';
 import { EventPublisher } from '../events/event-publisher.js';
 import { MediaNotFound } from '../net/media-client.js';
 import { BackupError } from './errors.js';
@@ -183,9 +184,10 @@ export class BackupService {
             }
             const copy = join(scratch, 'restored.db');
             await this.#copy(plain, copy);
-            const integrity = BackupService.integrity(copy, true);
+            const check = { signal: this.stopping.signal, timeoutMs: this.config.checkTimeoutMs };
+            const integrity = await SqliteCheck.integrity(copy, { ...check, readOnly: true });
             if (integrity !== 'ok') throw new Error(`integrity check failed: ${integrity}`);
-            return { integrity, tables: BackupService.tableCounts(copy) };
+            return { integrity, tables: await SqliteCheck.tableCounts(copy, check) };
           });
           ok = true;
         } finally {
@@ -203,25 +205,11 @@ export class BackupService {
     });
   }
 
-  /** Row count of every user table of a database file. @param {string} path @returns {Record<string, number>} */
-  static tableCounts(path) {
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-      /** @type {Record<string, number>} */ const out = {};
-      for (const t of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
-        out[String(t.name)] = Number(db.prepare(`SELECT COUNT(*) AS n FROM "${String(t.name).replace(/"/g, '""')}"`).get()?.n ?? 0);
-      }
-      return out;
-    } finally {
-      db.close();
-    }
-  }
-
   /** The cipher a backup was written with, picked by the key id on its record. @param {BackupRow} row */
   cipherOf(row) {
-    const id = row.key_id ?? KeyRing.DEFAULT_ID;
+    const id = String(row.key_id);
     const cipher = this.keys.get(id);
-    if (!cipher) throw new BackupError('KEY_UNKNOWN', `backup "${row.id}" is encrypted with key "${id}", which is not in BACKUP_KEYS or BACKUP_ENCRYPTION_KEY`, { keyId: id });
+    if (!cipher) throw new BackupError('KEY_UNKNOWN', `backup "${row.id}" is encrypted with key "${id}", which is not in BACKUP_KEYS`, { keyId: id });
     return cipher;
   }
 
@@ -251,7 +239,7 @@ export class BackupService {
         return err instanceof Error ? err.message : String(err);
       });
     }
-    return BackupService.integrity(plain, true);
+    return SqliteCheck.integrity(plain, { readOnly: true, signal: this.stopping.signal, timeoutMs: this.config.checkTimeoutMs });
   }
 
   /**
@@ -515,10 +503,10 @@ export class BackupService {
    */
   async rekey() {
     const active = this.keys.activeId;
-    if (!active) throw new BackupError('INVALID_STATE', 'no encryption key is active (set BACKUP_KEYS and BACKUP_ACTIVE_KEY, or BACKUP_ENCRYPTION_KEY)');
+    if (!active) throw new BackupError('INVALID_STATE', 'no encryption key is active (set BACKUP_KEYS, and BACKUP_ACTIVE_KEY when it lists more than one key)');
     if (this.rekeying) throw new BackupError('BUSY', 'a re-encryption is already running');
     const rows = this.store.notWithKey(active);
-    const unknown = [...new Set(rows.map((r) => r.key_id ?? KeyRing.DEFAULT_ID).filter((k) => !this.keys.has(k)))];
+    const unknown = [...new Set(rows.map((r) => String(r.key_id)).filter((k) => !this.keys.has(k)))];
     if (unknown.length) throw new BackupError('KEY_UNKNOWN', `backups are encrypted with key ids that are not configured: ${unknown.join(', ')}; add them to BACKUP_KEYS first`, { keyIds: unknown });
     const skipped = this.store.okAll().length - rows.length;
     this.rekeying = true;
@@ -703,23 +691,6 @@ export class BackupService {
   }
 
   /**
-   * `ok`, or the first problem `PRAGMA integrity_check` reports (or why the file would not open).
-   * @param {string} path @param {boolean} readOnly
-   */
-  static integrity(path, readOnly) {
-    let db;
-    try {
-      db = new DatabaseSync(path, { readOnly });
-      const rows = db.prepare('PRAGMA integrity_check').all();
-      return String(rows[0]?.integrity_check ?? 'no result');
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
-    } finally {
-      db?.close();
-    }
-  }
-
-  /**
    * @param {Source} source @param {string} id
    * @returns {Promise<BackupRow>}
    */
@@ -759,7 +730,7 @@ export class BackupService {
         const copy = new DatabaseSync(plainTmp);
         try { copy.exec('PRAGMA journal_mode = DELETE'); } finally { copy.close(); }
         await chmod(plainTmp, 0o600);
-        const integrity = BackupService.integrity(plainTmp, false);
+        const integrity = await SqliteCheck.integrity(plainTmp, { readOnly: false, signal, timeoutMs: this.config.checkTimeoutMs });
         if (integrity !== 'ok') throw new BackupError('INTEGRITY_FAILED', `integrity check failed: ${integrity}`);
       }
       if (cipher) {

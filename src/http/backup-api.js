@@ -5,7 +5,7 @@ import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
-import { Cursor, CursorError } from '@atc-web/atc-service-core/pagination';
+import { Cursor } from '@atc-web/atc-service-core/pagination';
 import { BackupError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { ByteRange } from './byte-range.js';
@@ -26,6 +26,9 @@ export class BackupApi {
 
   /** @param {Record<string, unknown>} p @returns {p is { seq: number }} */
   static isSeqCursor(p) { return Number.isSafeInteger(p.seq) && Number(p.seq) > 0; }
+
+  /** @param {Record<string, unknown>} p @returns {p is { at: number, id: string }} */
+  static isBackupCursor(p) { return Number.isSafeInteger(p.at) && Number(p.at) >= 0 && typeof p.id === 'string' && /^bk_[0-9a-z]{6,12}[0-9a-f]{16}$/.test(p.id); }
 
   /**
    * @param {object} deps
@@ -126,13 +129,7 @@ export class BackupApi {
       if (!this.walShipper?.ships(id)) throw new BackupError('INVALID_STATE', `WAL shipping is not enabled for "${id}" (WAL_SHIP_DIR, WAL_SHIP_SOURCES)`);
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      let beforeSeq;
-      if (q.cursor) {
-        try { beforeSeq = Cursor.decode(q.cursor, BackupApi.isSeqCursor).seq; } catch (err) {
-          if (err instanceof CursorError) throw new BackupError('INVALID_CURSOR', 'cursor is not valid');
-          throw err;
-        }
-      }
+      const beforeSeq = q.cursor ? Cursor.decode(q.cursor, BackupApi.isSeqCursor).seq : undefined;
       const r = await this.walShipper.list(id, { limit, beforeSeq: /** @type {number|undefined} */ (beforeSeq) });
       const page = r.rows.slice(0, limit);
       const last = page.at(-1);
@@ -148,11 +145,11 @@ export class BackupApi {
       const q = /** @type {{ source?: string, status?: string, limit?: string, cursor?: string }} */ (request.query);
       if (q.source) ApiKeyAuth.assertSource(request.apiKey, q.source);
       const limit = q.limit ? Number(q.limit) : 50;
-      const [at, id] = q.cursor ? q.cursor.split('~') : [];
-      const rows = s.store.list({ sources: request.apiKey.sources, source: q.source, status: q.status, before: q.cursor ? { at: Number(at), id } : undefined, limit: limit + 1 });
+      const before = q.cursor ? Cursor.decode(q.cursor, BackupApi.isBackupCursor) : undefined;
+      const rows = s.store.list({ sources: request.apiKey.sources, source: q.source, status: q.status, before: before ? { at: before.at, id: before.id } : undefined, limit: limit + 1 });
       const page = rows.slice(0, limit);
       const last = page.at(-1);
-      return { items: page.map(Views.backup), nextCursor: rows.length > limit && last ? `${last.started_at}~${last.id}` : null };
+      return { items: page.map(Views.backup), nextCursor: rows.length > limit && last ? Cursor.encode({ at: last.started_at, id: last.id }) : null };
     });
 
     api.get('/backups/:id', { ...read, schema: { params: Schemas.idParams } }, async (request) => ({ backup: Views.backup(backupOf(request)) }));

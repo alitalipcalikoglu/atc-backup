@@ -33,7 +33,7 @@ test('API: copy, reconcile and rekey are audit events with counts only', async (
   t.after(w.cleanup);
   const audit = new AuditClient({ target: { url: 'http://audit.test', apiKey: 'a'.repeat(40) }, logger: silent, fetch: async () => new Response('{}', { status: 200 }) });
   const media = fakeMedia();
-  const { app, store } = await buildApp(w.dir, { BACKUP_ENCRYPTION_KEY: 'ab'.repeat(32) }, { audit }, { media });
+  const { app, store } = await buildApp(w.dir, { BACKUP_KEYS: `default:${'ab'.repeat(32)}` }, { audit }, { media });
   t.after(() => app.close());
   const a = bearer(ADMIN_KEY);
   const id = JSON.parse((await app.inject({ method: 'POST', url: '/v1/sources/app/backups', headers: a })).body).backup.id;

@@ -15,7 +15,7 @@ export class Views {
       drill: b.drill_at === null ? null : { at: Views.iso(b.drill_at), ok: b.drill_ok === 1, detail: JSON.parse(b.drill_detail ?? 'null') },
       media: b.media_id || b.media_error ? { fileId: b.media_id, error: b.media_error } : null,
       copy: b.copy_status ? { status: b.copy_status, attempts: Number(b.copy_attempts), lastError: b.media_error, mediaId: b.media_id, nextAttemptAt: b.copy_status === 'pending' ? Views.iso(b.copy_next_at) : null } : null,
-      keyId: b.encrypted === 1 ? b.key_id ?? 'default' : null,
+      keyId: b.encrypted === 1 ? b.key_id : null,
     };
   }
 

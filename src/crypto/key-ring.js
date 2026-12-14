@@ -6,9 +6,28 @@ import { Cipher } from './cipher.js';
  * after a rotation until `POST /v1/rekey` has re-encrypted every file written with them.
  */
 export class KeyRing {
-  /** Id of the key given in the single-key form (`BACKUP_ENCRYPTION_KEY`), and of every backup encrypted before key ids existed. */
-  static DEFAULT_ID = 'default';
   static ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+  /**
+   * The `BACKUP_KEYS` form, `id:hex,...` (64 hex characters per key), shared by the service, the
+   * decrypt CLI and the standby CLI. Throws `Error` with a message naming the bad entry.
+   * @param {string} raw
+   * @returns {Record<string, string>} key id -> lowercase hex, in configuration order
+   */
+  static parse(raw) {
+    /** @type {Record<string, string>} */
+    const keys = {};
+    for (const entry of raw.split(',').map((x) => x.trim()).filter(Boolean)) {
+      const at = entry.indexOf(':');
+      const id = at > 0 ? entry.slice(0, at).trim() : '';
+      if (!KeyRing.ID_PATTERN.test(id)) throw new Error('BACKUP_KEYS entries are id:hex with a lowercase id (letters, digits, dash, underscore; up to 32)');
+      if (Object.hasOwn(keys, id)) throw new Error(`BACKUP_KEYS id "${id}" is listed twice`);
+      const hex = entry.slice(at + 1).trim();
+      if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw new Error(`BACKUP_KEYS "${id}" must be 64 hex characters (32 bytes)`);
+      keys[id] = hex.toLowerCase();
+    }
+    return keys;
+  }
 
   /**
    * @param {Record<string, string>} keys key id -> 64 hex characters

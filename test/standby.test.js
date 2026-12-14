@@ -58,7 +58,7 @@ test('standby: pulls the newest verified snapshot, swaps it in, skips when curre
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('standby: decrypts an encrypted snapshot with BACKUP_ENCRYPTION_KEY and checks integrity', async () => {
+test('standby: decrypts an encrypted snapshot with the BACKUP_KEYS key its keyId names and checks integrity', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'standby-enc-'));
   try {
     const plain = join(dir, 'plain.db');
@@ -67,17 +67,17 @@ test('standby: decrypts an encrypted snapshot with BACKUP_ENCRYPTION_KEY and che
     db.close();
     const enc = join(dir, 'snap.db.enc');
     await Cipher.fromHex(KEY).encrypt(plain, enc);
-    const backup = { id: 'bk_mv8abcde0123456789abcdef', format: 'sqlite', encrypted: true, size: readFileSync(enc).length, sha256: createHash('sha256').update(readFileSync(enc)).digest('hex') };
+    const backup = { id: 'bk_mv8abcde0123456789abcdef', format: 'sqlite', encrypted: true, keyId: 'k1', size: readFileSync(enc).length, sha256: createHash('sha256').update(readFileSync(enc)).digest('hex') };
     const target = join(dir, 'auth.db');
-    await assert.rejects(new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), fetchImpl: primary(enc, backup).fetchImpl }).pull('atc-auth', target), /set BACKUP_ENCRYPTION_KEY/);
-    await new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), encryptionKey: KEY, fetchImpl: primary(enc, backup).fetchImpl }).pull('atc-auth', target);
+    await assert.rejects(new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), fetchImpl: primary(enc, backup).fetchImpl }).pull('atc-auth', target), /key "k1"; add it to BACKUP_KEYS/);
+    await new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), keys: { k1: KEY }, fetchImpl: primary(enc, backup).fetchImpl }).pull('atc-auth', target);
     const copy = new DatabaseSync(target, { readOnly: true });
     assert.equal(/** @type {any} */ (copy.prepare('SELECT v FROM t').get()).v, 'sealed');
     copy.close();
     // After a key rotation the snapshot names its key; the standby picks it from BACKUP_KEYS.
     const rotated = { ...backup, id: 'bk_mv8abcde0123456789abcde0', keyId: 'k2' };
-    await assert.rejects(new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), encryptionKey: 'cd'.repeat(32), fetchImpl: primary(enc, rotated).fetchImpl }).pull('atc-auth', target), /key "k2"/);
-    const r = await new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), encryptionKey: 'cd'.repeat(32), keys: { k2: KEY }, fetchImpl: primary(enc, rotated).fetchImpl }).pull('atc-auth', target);
+    await assert.rejects(new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), keys: { k1: 'cd'.repeat(32) }, fetchImpl: primary(enc, rotated).fetchImpl }).pull('atc-auth', target), /key "k2"/);
+    const r = await new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), keys: { k1: 'cd'.repeat(32), k2: KEY }, fetchImpl: primary(enc, rotated).fetchImpl }).pull('atc-auth', target);
     assert.equal(r.status, 'updated');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

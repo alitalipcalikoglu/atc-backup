@@ -9,7 +9,7 @@ export class BackupStore {
       insert: raw.prepare('INSERT INTO backups (id, source, status, trigger, created_by, started_at) VALUES (?, ?, \'running\', ?, ?, ?)'),
       finishOk: raw.prepare('UPDATE backups SET status = \'ok\', file = ?, size = ?, sha256 = ?, pages = ?, format = ?, encrypted = ?, key_id = ?, finished_at = ?, verified_at = ?, verify_ok = 1 WHERE id = ?'),
       rekeyed: raw.prepare('UPDATE backups SET file = ?, size = ?, sha256 = ?, key_id = ?, verified_at = ?, verify_ok = 1 WHERE id = ? AND status = \'ok\''),
-      notWithKey: raw.prepare('SELECT * FROM backups WHERE status = \'ok\' AND encrypted = 1 AND (key_id IS NULL OR key_id != ?) ORDER BY started_at, id'),
+      notWithKey: raw.prepare('SELECT * FROM backups WHERE status = \'ok\' AND encrypted = 1 AND key_id != ? ORDER BY started_at, id'),
       filesOf: raw.prepare('SELECT file FROM backups WHERE source = ? AND file IS NOT NULL'),
       okAll: raw.prepare('SELECT * FROM backups WHERE status = \'ok\' ORDER BY started_at, id'),
       copyQueue: raw.prepare('UPDATE backups SET copy_status = \'pending\', copy_attempts = 0, copy_next_at = ?, media_id = NULL, media_error = ? WHERE id = ?'),

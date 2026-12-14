@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 
 /**
  * Encryption of stored backups with AES-256-GCM. File layout: `ATCBK1\n` (7 bytes), a random 12-byte IV,
- * the ciphertext, the 16-byte authentication tag. The key is 32 bytes (`BACKUP_ENCRYPTION_KEY`, 64 hex
+ * the ciphertext, the 16-byte authentication tag. The key is 32 bytes (one `BACKUP_KEYS` entry, 64 hex
  * characters). Decryption writes to a temporary file the caller removes; a wrong key or a changed byte
  * fails at the end (the tag) and the caller must not use the output. The file does not name its key:
  * the backup record stores the key id (`KeyRing`), and `POST /v1/rekey` re-encrypts old files with the

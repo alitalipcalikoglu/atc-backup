@@ -1,6 +1,6 @@
 # Key rotation and re-encryption
 
-Backups record the id of the key they were encrypted with (`keyId` on the backup). The single `BACKUP_ENCRYPTION_KEY` is the key id `default`; every backup encrypted before key ids existed carries it.
+Backups record the id of the key they were encrypted with (`keyId` on the backup). Keys live in one place, `BACKUP_KEYS=id:hex,…`.
 
 ## Rotating
 
@@ -8,13 +8,11 @@ Backups record the id of the key they were encrypted with (`keyId` on the backup
 2. Keep the old key and add the new one, making it active:
 
 ```bash
-BACKUP_ENCRYPTION_KEY=<old 64 hex>        # stays: key id "default"
-BACKUP_KEYS=k2026:<new 64 hex>
+BACKUP_KEYS=k2025:<old 64 hex>,k2026:<new 64 hex>
 BACKUP_ACTIVE_KEY=k2026
 ```
 
-   (Or move the old key into the ring: `BACKUP_KEYS=default:<old>,k2026:<new>` without `BACKUP_ENCRYPTION_KEY`.)
-3. Restart. New backups use `k2026`; old ones are still read with `default`.
+3. Restart. New backups use `k2026`; old ones are still read with `k2025`.
 4. Re-encrypt the old ones (admin key without a source scope):
 
 ```bash

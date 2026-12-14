@@ -65,9 +65,10 @@
  * @property {{ url: string, apiKey: string, timeoutMs: number }|null} webhookOut  atc-webhook-out target for operational events (null = off).
  * @property {Schedule} schedule
  * @property {boolean} allowLiveRestore
- * @property {Record<string, string>} encryptionKeys  Key id -> 64 hex characters (`BACKUP_KEYS`, `BACKUP_ENCRYPTION_KEY` as `default`).
+ * @property {Record<string, string>} encryptionKeys  Key id -> 64 hex characters (`BACKUP_KEYS`).
  * @property {string|null} activeKeyId  Key new backups are encrypted with; null = stored unencrypted.
  * @property {number} drillIntervalHours  Hours between automatic restore drills of the newest backup per source; 0 = off.
+ * @property {number} checkTimeoutMs  Time limit of one integrity check or drill row count (`CHECK_TIMEOUT_MS`); the check runs in a child process that is killed at the limit or at shutdown.
  * @property {number} copyRetryMax  Retries of a failed copy to atc-media after the first attempt (`COPY_RETRY_MAX`).
  * @property {WalShip|null} walShip  WAL shipping for a standby; null = off.
  */

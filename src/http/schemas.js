@@ -11,7 +11,7 @@ export class Schemas {
       source: Schemas.source,
       status: { type: 'string', enum: ['running', 'ok', 'failed'] },
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', pattern: '^[0-9]{1,15}~bk_[0-9a-z]{6,12}[0-9a-f]{16}$' },
+      cursor: { type: 'string', minLength: 1, maxLength: 512 },
     },
   };
   static restore = {
@@ -29,7 +29,7 @@ export class Schemas {
     type: 'object', additionalProperties: false,
     properties: {
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', maxLength: 512 },
+      cursor: { type: 'string', minLength: 1, maxLength: 512 },
     },
   };
 }

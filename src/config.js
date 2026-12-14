@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 
 import { KeyRing } from './crypto/key-ring.js';
+import { SqliteCheck } from './domain/sqlite-check.js';
 import { EventPublisher } from './events/event-publisher.js';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
@@ -40,6 +41,7 @@ export class Config {
     this.encryptionKeys = Object.freeze({ ...v.encryptionKeys });
     this.activeKeyId = v.activeKeyId;
     this.drillIntervalHours = v.drillIntervalHours;
+    this.checkTimeoutMs = v.checkTimeoutMs;
     this.copyRetryMax = v.copyRetryMax;
     this.walShip = v.walShip ? Object.freeze({ ...v.walShip, sources: Object.freeze([...v.walShip.sources]) }) : null;
     Object.freeze(this);
@@ -121,6 +123,7 @@ export class Config {
       encryptionKeys: keys.keys,
       activeKeyId: keys.activeId,
       drillIntervalHours: r.integer('DRILL_INTERVAL_HOURS', 24, { min: 0, max: 8_760 }),
+      checkTimeoutMs: r.duration('CHECK_TIMEOUT_MS', SqliteCheck.TIMEOUT_MS, { min: 1_000, max: 86_400_000 }),
       copyRetryMax: r.integer('COPY_RETRY_MAX', 5, { min: 0, max: 50 }),
       walShip: Config.#parseWalShip(r, sources, backupDir, restoreDir),
     });
@@ -147,24 +150,14 @@ export class Config {
   }
 
   /**
-   * Encryption keys. `BACKUP_KEYS=id:hex,...` with `BACKUP_ACTIVE_KEY`, and the single-key form
-   * `BACKUP_ENCRYPTION_KEY=hex`, which is the key id `default` (the id every backup encrypted before key
-   * ids existed carries). Both forms may be combined while rotating away from the single key.
+   * Encryption keys: `BACKUP_KEYS=id:hex,...`, with `BACKUP_ACTIVE_KEY` naming the key new backups use
+   * (required when more than one key is listed). No keys means backups are stored unencrypted.
    * @param {EnvReader} r @returns {{ keys: Record<string, string>, activeId: string|null }}
    */
   static #parseKeys(r) {
     /** @type {Record<string, string>} */
-    const keys = {};
-    const single = Config.#parseKey(r.optional('BACKUP_ENCRYPTION_KEY'), 'BACKUP_ENCRYPTION_KEY');
-    for (const entry of r.optional('BACKUP_KEYS').split(',').map((x) => x.trim()).filter(Boolean)) {
-      const at = entry.indexOf(':');
-      const id = at > 0 ? entry.slice(0, at).trim() : '';
-      if (!KeyRing.ID_PATTERN.test(id)) throw new ConfigError('BACKUP_KEYS entries are id:hex with a lowercase id (letters, digits, dash, underscore; up to 32)');
-      if (Object.hasOwn(keys, id)) throw new ConfigError(`BACKUP_KEYS id "${id}" is listed twice`);
-      if (id === KeyRing.DEFAULT_ID && single) throw new ConfigError(`BACKUP_KEYS names "${KeyRing.DEFAULT_ID}", the id of BACKUP_ENCRYPTION_KEY; set it in one place`);
-      keys[id] = /** @type {string} */ (Config.#parseKey(entry.slice(at + 1).trim(), `BACKUP_KEYS "${id}"`));
-    }
-    if (single) keys[KeyRing.DEFAULT_ID] = single;
+    let keys;
+    try { keys = KeyRing.parse(r.optional('BACKUP_KEYS')); } catch (err) { throw new ConfigError(/** @type {Error} */ (err).message); }
     const ids = Object.keys(keys);
     const active = r.optional('BACKUP_ACTIVE_KEY');
     if (active) {
@@ -223,13 +216,6 @@ export class Config {
       out.push({ id, path: abs, kind, ownerUrl: null });
     }
     return out;
-  }
-
-  /** 64 hex characters (32 bytes), empty = none. @param {string} raw @param {string} name @returns {string|null} */
-  static #parseKey(raw, name) {
-    if (!raw) return null;
-    if (!/^[0-9a-fA-F]{64}$/.test(raw)) throw new ConfigError(`${name} must be 64 hex characters (32 bytes)`);
-    return raw.toLowerCase();
   }
 
   /** @param {EnvReader} r */

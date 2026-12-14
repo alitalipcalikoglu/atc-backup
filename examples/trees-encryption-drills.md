@@ -20,18 +20,20 @@ A tree is never restored live: put the restored files in place yourself, with th
 ## Encryption at rest
 
 ```bash
-BACKUP_ENCRYPTION_KEY=$(openssl rand -hex 32)      # keep it OUTSIDE the backup volume
+BACKUP_KEYS=k1:$(openssl rand -hex 32)      # keep it OUTSIDE the backup volume
 ```
 
 New backups are stored AES-256-GCM encrypted (`app-20261014T020000Z-ab12cd34.db.enc`, `"encrypted": true`). Verify, drill and restore decrypt on the fly; a wrong key or a changed byte fails at the authentication tag. Downloads and the media copy are the encrypted file. Outside the service:
 
 ```bash
-BACKUP_ENCRYPTION_KEY=... npm run decrypt -- app-....db.enc app.db
+BACKUP_KEYS=k1:... npm run decrypt -- app-....db.enc app.db
+# several keys: every one is tried; BACKUP_KEY_ID=<the backup's keyId> picks one
 ```
 
 Pitfalls:
+- The integrity check and the drill's row counts run in a child process, never on the service's event loop; shutdown kills it at once. One check is limited to `CHECK_TIMEOUT_MS` (10 min): a database whose check takes longer fails the backup, verify or drill with `the check took longer than … ms (CHECK_TIMEOUT_MS)`. Raise the limit for very large files.
 - Without the key an encrypted backup is unreadable. The stack does not generate a key for you for that reason: store it in your secret manager first.
-- Older, unencrypted backups stay as they are; a new key does not re-encrypt them, and there is no key rotation (old files need their old key).
+- Older, unencrypted backups stay as they are; a new key does not re-encrypt them, and a key rotation keeps old files on their old key until `POST /v1/rekey` (see [key-rotation.md](key-rotation.md)).
 - The key protects files at rest and in off-host copies; someone with the key and the backup volume reads everything.
 
 ## Restore drills

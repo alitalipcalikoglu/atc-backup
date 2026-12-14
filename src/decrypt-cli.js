@@ -1,16 +1,33 @@
+import { rm } from 'node:fs/promises';
 import { Cipher } from './crypto/cipher.js';
+import { KeyRing } from './crypto/key-ring.js';
 
-// Decrypts a stored backup outside the service: `BACKUP_ENCRYPTION_KEY=<64 hex> npm run decrypt -- <encrypted-file> <output-file>`.
+// Decrypts a stored backup outside the service:
+// `BACKUP_KEYS=<id:64 hex,...> [BACKUP_KEY_ID=<id>] npm run decrypt -- <encrypted-file> <output-file>`.
+// With `BACKUP_KEY_ID` only that key is used (the backup record's `keyId`); without it every listed key is tried.
+const usage = 'usage: BACKUP_KEYS=<id:64 hex,...> [BACKUP_KEY_ID=<id>] npm run decrypt -- <encrypted-file> <output-file>';
 const [input, output] = process.argv.slice(2);
-const key = process.env.BACKUP_ENCRYPTION_KEY ?? '';
-if (!input || !output || !/^[0-9a-fA-F]{64}$/.test(key)) {
-  console.error('usage: BACKUP_ENCRYPTION_KEY=<64 hex characters> npm run decrypt -- <encrypted-file> <output-file>');
+/** @type {Record<string, string>} */
+let keys = {};
+try { keys = KeyRing.parse(process.env.BACKUP_KEYS ?? ''); } catch (err) { console.error(err instanceof Error ? err.message : String(err)); }
+const only = process.env.BACKUP_KEY_ID ?? '';
+const ids = only ? (Object.hasOwn(keys, only) ? [only] : []) : Object.keys(keys);
+if (!input || !output || ids.length === 0) {
+  console.error(only && Object.keys(keys).length ? `BACKUP_KEY_ID "${only}" is not in BACKUP_KEYS` : usage);
   process.exit(2);
 }
-try {
-  await Cipher.fromHex(key).decrypt(input, output);
-  console.log(`decrypted ${input} -> ${output}`);
-} catch (err) {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
+/** @type {string} */
+let last = '';
+for (const id of ids) {
+  try {
+    await Cipher.fromHex(keys[id]).decrypt(input, output);
+    console.log(`decrypted ${input} -> ${output} with key "${id}"`);
+    process.exit(0);
+  } catch (err) {
+    last = err instanceof Error ? err.message : String(err);
+    await rm(output, { force: true });
+    if (!/wrong key/.test(last)) break;
+  }
 }
+console.error(last);
+process.exit(1);

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { BackupService } from '../src/domain/backup-service.js';
+import { SqliteCheck } from '../src/domain/sqlite-check.js';
 import { manualClock, testService, workspace } from './helpers.js';
 
 const count = (/** @type {string} */ path) => { const db = new DatabaseSync(path, { readOnly: true }); try { return Number(db.prepare('SELECT COUNT(*) AS n FROM items').get()?.n); } finally { db.close(); } };
@@ -22,7 +23,7 @@ test('backup: online copy of a live WAL database, self-contained, checksummed, i
   assert.deepEqual(readdirSync(join(w.dir, 'backups', 'app')), [row.file], 'no partial files or sidecars');
   assert.equal(await BackupService.sha256(path), row.sha256);
   assert.equal(count(path), 3, 'rows still in the WAL are part of the backup');
-  assert.equal(BackupService.integrity(path, true), 'ok');
+  assert.equal(await SqliteCheck.integrity(path, { readOnly: true }), 'ok');
   w.live.app.prepare('INSERT INTO items (name) VALUES (?)').run('after');
   assert.equal(count(join(w.dir, 'app.db')), 4, 'the live database keeps working');
 });
@@ -252,7 +253,7 @@ test('media: a failed copy is retried with bounded backoff up to COPY_RETRY_MAX;
   /** @type {any[]} */ const events = [];
   const publisher = { publish: (/** @type {string} */ type, /** @type {any} */ data) => events.push({ type, ...data }), metricLines: () => [], close: async () => {} };
   const media = { upload: async () => { ups++; if (fail) throw new Error('503'); return { id: `m${ups}`, size: 1 }; }, delete: async () => {} };
-  const { service, store } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: 'ab'.repeat(32), BACKUP_INTERVAL_MIN: '0', COPY_RETRY_MAX: '2' }, { media, now: clock.now, publisher });
+  const { service, store } = testService(w.dir, { BACKUP_KEYS: `default:${'ab'.repeat(32)}`, BACKUP_INTERVAL_MIN: '0', COPY_RETRY_MAX: '2' }, { media, now: clock.now, publisher });
   const b = await service.run('app', { trigger: 'manual', by: 'x' });
   assert.deepEqual([b.media_id, b.media_error, b.copy_status, b.copy_attempts, ups], [null, '503', 'pending', 1, 1]);
   assert.equal(b.copy_next_at, clock.now() + BackupService.COPY_BACKOFF_BASE_MS);

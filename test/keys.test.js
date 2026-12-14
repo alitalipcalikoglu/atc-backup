@@ -12,22 +12,20 @@ const K2 = 'cd'.repeat(32);
 const K3 = 'ef'.repeat(32);
 const code = (/** @type {string} */ c) => (/** @type {any} */ e) => e.code === c;
 
-test('Config: BACKUP_KEYS with BACKUP_ACTIVE_KEY; BACKUP_ENCRYPTION_KEY is the key id default', () => {
+test('Config: BACKUP_KEYS with BACKUP_ACTIVE_KEY is the only key form', () => {
   const c = Config.fromEnv(testEnv('/w', { BACKUP_KEYS: `old:${K1},new:${K2.toUpperCase()}`, BACKUP_ACTIVE_KEY: 'new' }));
   assert.deepEqual([c.encryptionKeys, c.activeKeyId, c.encryptionKey], [{ old: K1, new: K2 }, 'new', K2]);
-  const single = Config.fromEnv(testEnv('/w', { BACKUP_ENCRYPTION_KEY: K1 }));
-  assert.deepEqual([single.encryptionKeys, single.activeKeyId], [{ default: K1 }, 'default']);
+  const removed = Config.fromEnv(testEnv('/w', { BACKUP_ENCRYPTION_KEY: K1 }));
+  assert.deepEqual([removed.encryptionKeys, removed.activeKeyId], [{}, null], 'regression: the removed single-key variable is not read');
   const one = Config.fromEnv(testEnv('/w', { BACKUP_KEYS: `only:${K1}` }));
   assert.equal(one.activeKeyId, 'only', 'one key needs no BACKUP_ACTIVE_KEY');
-  const both = Config.fromEnv(testEnv('/w', { BACKUP_ENCRYPTION_KEY: K1, BACKUP_KEYS: `k2:${K2}`, BACKUP_ACTIVE_KEY: 'k2' }));
-  assert.deepEqual(Object.keys(both.encryptionKeys).sort(), ['default', 'k2']);
   assert.equal(Config.fromEnv(testEnv('/w')).activeKeyId, null);
   const bad = (/** @type {Record<string, string>} */ o, /** @type {RegExp} */ re) => assert.throws(() => Config.fromEnv(testEnv('/w', o)), (e) => e instanceof ConfigError && re.test(e.message));
   bad({ BACKUP_KEYS: `a:${K1},b:${K2}` }, /BACKUP_ACTIVE_KEY is required/);
   bad({ BACKUP_KEYS: `a:${K1}`, BACKUP_ACTIVE_KEY: 'b' }, /not a configured key id/);
   bad({ BACKUP_ACTIVE_KEY: 'a' }, /no keys set/);
   bad({ BACKUP_KEYS: `a:${K1},a:${K2}`, BACKUP_ACTIVE_KEY: 'a' }, /listed twice/);
-  bad({ BACKUP_KEYS: `default:${K2}`, BACKUP_ENCRYPTION_KEY: K1 }, /set it in one place/);
+  bad({ BACKUP_KEYS: 'a:' }, /BACKUP_KEYS "a" must be 64 hex/);
   bad({ BACKUP_KEYS: 'a:short' }, /BACKUP_KEYS "a" must be 64 hex/);
   bad({ BACKUP_KEYS: `A:${K1}` }, /lowercase id/);
 });
@@ -36,7 +34,7 @@ test('rekey: every backup on another key is re-encrypted with the active key, cr
   const w = workspace();
   t.after(w.cleanup);
   const media = fakeMedia();
-  const first = testService(w.dir, { BACKUP_ENCRYPTION_KEY: K1 }, { media });
+  const first = testService(w.dir, { BACKUP_KEYS: `default:${K1}` }, { media });
   const a = await first.service.run('app', { trigger: 'manual', by: 'x' });
   const b = await first.service.run('logs', { trigger: 'manual', by: 'x' });
   assert.deepEqual([a.key_id, b.key_id], ['default', 'default']);
@@ -44,7 +42,7 @@ test('rekey: every backup on another key is re-encrypted with the active key, cr
   const p = await plainSvc.service.run('app', { trigger: 'manual', by: 'x' });
   assert.equal(p.encrypted, 0);
 
-  const { service, store } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: K1, BACKUP_KEYS: `k2:${K2}`, BACKUP_ACTIVE_KEY: 'k2' }, { store: first.store, media });
+  const { service, store } = testService(w.dir, { BACKUP_KEYS: `default:${K1},k2:${K2}`, BACKUP_ACTIVE_KEY: 'k2' }, { store: first.store, media });
   const c = await service.run('app', { trigger: 'manual', by: 'x' });
   assert.equal(c.key_id, 'k2');
   const oldA = service.pathOf(a);
@@ -79,7 +77,7 @@ test('rekey: every backup on another key is re-encrypted with the active key, cr
 test('rekey: recover() removes the duplicate a crash left during re-encryption, keeps every named file and every backup no record knows', async (t) => {
   const w = workspace();
   t.after(w.cleanup);
-  const { service, store, config } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: K1 });
+  const { service, store, config } = testService(w.dir, { BACKUP_KEYS: `default:${K1}` });
   const a = await service.run('app', { trigger: 'manual', by: 'x' });
   const dir = join(config.backupDir, 'app');
   const stray = BackupService.rekeyName(String(a.file), 'k2');
@@ -106,7 +104,7 @@ test('rekey: recover() removes the duplicate a crash left during re-encryption, 
 test('API: POST /v1/rekey is admin only and refuses source-scoped keys', async (t) => {
   const w = workspace();
   t.after(w.cleanup);
-  const { app } = await buildApp(w.dir, { BACKUP_ENCRYPTION_KEY: K1 });
+  const { app } = await buildApp(w.dir, { BACKUP_KEYS: `default:${K1}` });
   t.after(() => app.close());
   const run = JSON.parse((await app.inject({ method: 'POST', url: '/v1/sources/app/backups', headers: bearer(ADMIN_KEY) })).body).backup;
   assert.equal(run.keyId, 'default');

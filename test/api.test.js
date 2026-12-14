@@ -38,6 +38,13 @@ test('API: run, list, get, download with checksum, verify, restore, delete', asy
   assert.equal(page1.items[0].id, failed.id);
   const page2 = JSON.parse((await app.inject({ method: 'GET', url: `/v1/backups?limit=1&cursor=${encodeURIComponent(page1.nextCursor)}`, headers: bearer(READ_KEY) })).body);
   assert.deepEqual([page2.items[0].id, page2.nextCursor], [b.id, null]);
+  assert.match(page1.nextCursor, /^[A-Za-z0-9_-]+$/, 'opaque cursor');
+  assert.equal(page1.nextCursor.includes('~'), false);
+  // Regression: a bad cursor is 400 INVALID_CURSOR from the core error, not a schema failure.
+  for (const bad of ['nope!', 'bm9wZQ', Buffer.from(JSON.stringify({ at: 1, id: 'x' })).toString('base64url'), `${Date.now()}~${b.id}`]) {
+    const res = await app.inject({ method: 'GET', url: `/v1/backups?cursor=${encodeURIComponent(bad)}`, headers: bearer(READ_KEY) });
+    assert.deepEqual([res.statusCode, JSON.parse(res.body).error.code], [400, 'INVALID_CURSOR'], bad);
+  }
   assert.equal(JSON.parse((await app.inject({ method: 'GET', url: '/v1/backups?status=ok', headers: a })).body).items.length, 1);
 
   assert.equal((await app.inject({ method: 'GET', url: `/v1/backups/${b.id}/download`, headers: bearer(READ_KEY) })).statusCode, 403, 'downloads are admin only');

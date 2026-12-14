@@ -30,5 +30,6 @@ bk $BACKUP/v1/backups/bk_m1x2y3z4a1b2c3d4e5f60718
 ```
 
 Pitfalls:
+- `nextCursor` is opaque: pass it back unchanged. A cursor that was edited or comes from another list answers `400 INVALID_CURSOR`.
 - A second run for the same source while one is running answers `409 BUSY`. Runs of different sources queue one after another.
 - The request waits for the backup. Large files take as long as reading them from disk.

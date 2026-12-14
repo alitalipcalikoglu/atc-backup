@@ -24,12 +24,13 @@ Tests and type check: `npm test`, `npm run typecheck`.
 - **Retention**: after each successful backup, keep the newest `RETENTION_COUNT`, drop those older than `RETENTION_DAYS`; the newest is always kept. Safety copies (`pre-restore`) are kept apart: the newest 3 per source, so a restore never evicts scheduled backups.
 - **Restore**: to `RESTORE_DIR/<target>` (a file, or a directory for a tree), or (databases only, with `ALLOW_LIVE_RESTORE=true` and `confirm`) over the live file after a safety backup. `from: "media"` restores the atc-media copy (downloaded to a temporary file, checked against the recorded size and SHA-256) when the local file is lost.
 - **Live-restore guard**: a live restore is refused with `409 OWNER_RUNNING` while the owning service runs: its `/health` (`BACKUP_OWNER_URLS`) answers, or another connection holds the database write lock (a `BEGIN IMMEDIATE` probe with `busy_timeout = 0` that rolls back at once, so it never keeps the lock). `force: true` overrides it.
-- **Encryption**: with an active key every new backup is stored AES-256-GCM encrypted (`*.enc`) and records its key id; verify, drill and restore decrypt on the fly with the key the record names; `npm run decrypt` opens a file outside the service. Keys: `BACKUP_KEYS=id:hex,…` with `BACKUP_ACTIVE_KEY`, or the single `BACKUP_ENCRYPTION_KEY`, which is the key id `default` (backups written before key ids existed carry it).
+- **Encryption**: with an active key every new backup is stored AES-256-GCM encrypted (`*.enc`) and records its key id; verify, drill and restore decrypt on the fly with the key the record names; `npm run decrypt` opens a file outside the service. Keys: `BACKUP_KEYS=id:hex,…`, with `BACKUP_ACTIVE_KEY` when it lists more than one key; it is the only key setting.
 - **Key rotation**: add the new key to `BACKUP_KEYS`, make it `BACKUP_ACTIVE_KEY`, keep the old one, call `POST /v1/rekey`: every backup on another key is re-encrypted with the active one (new file `….k-<id>.enc` read back and compared before it replaces the old one; a crash leaves at most a second file of the backup, removed at the next start). When `failed` is empty, the old key can go. See [examples/key-rotation.md](examples/key-rotation.md).
 - **Off-host copies**: with `MEDIA_URL` each successful backup is copied to atc-media. A failed copy stays `pending` and a worker retries it with doubling delays (60 s up to 1 h) until `COPY_RETRY_MAX` retries have failed (`failed`); `POST /v1/backups/:id/copy` retries on demand, `POST /v1/reconcile` re-queues copies missing in atc-media and reports orphans (nothing is deleted).
 - **WAL shipping** (limited, for a standby): with `WAL_SHIP_DIR` every `WAL_SHIP_INTERVAL_SEC` the service runs `PRAGMA wal_checkpoint(PASSIVE)` on each shipped database and copies its `-wal` file, cut at the last whole frame, to `WAL_SHIP_DIR/<source>/<seq>.wal` with a `manifest.json`; an unchanged WAL ships nothing; the newest `WAL_SHIP_KEEP` are kept. See [examples/wal-shipping.md](examples/wal-shipping.md).
 - **Warm standby**: `npm run standby -- <source> <target-file>` on a second host pulls the newest successful snapshot from the primary (`PRIMARY_BACKUP_URL`, `PRIMARY_BACKUP_API_KEY`), checks its checksum and integrity and swaps it in; see [examples/standby.md](examples/standby.md).
 - **Restore drill**: every `DRILL_INTERVAL_HOURS` (24) the newest backup of each source is restored into a scratch place and read back (row counts of every table, or every archive entry); a failure publishes `ops.backup.failed`.
+- **Integrity checks off the event loop**: `PRAGMA integrity_check` (after every backup, on verify and drill) and the drill's row counts run in a short-lived child process. Shutdown kills it at once, so a huge database never holds the process past PM2's `kill_timeout`, and `CHECK_TIMEOUT_MS` (10 min) bounds one check: a database whose check takes longer fails that backup, verify or drill with a message naming the limit. Raise it for very large files.
 
 ## API
 
@@ -55,7 +56,7 @@ Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_A
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Sources are a complete list (`nextCursor: null`); backups page newest first. Backups have `bk_<time><random>` ids (the platform's one id format); source ids are natural keys.
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor` (opaque; a bad one is `400 INVALID_CURSOR`). Sources are a complete list (`nextCursor: null`); backups page newest first. Backups have `bk_<time><random>` ids (the platform's one id format); source ids are natural keys.
 - Backup, verify, drill and restore honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`.
 
 ## Examples
@@ -70,11 +71,11 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 | `BACKUP_API_KEYS` | required | `id:secret[:role][:source+source]`; the platform roles `read`, `write`, `readwrite` (default), `admin`: `write` runs, verifies and drills, `admin` alone downloads, restores and deletes. A key without the role gets `403 FORBIDDEN` before the body is validated |
 | `BACKUP_SOURCES` | empty | `id=path,…`; relative paths resolve against the working directory |
 | `BACKUP_TREES` | empty | `id=path,…` for files and directories (packed as tar.gz; needs `tar` on the host) |
-| `BACKUP_ENCRYPTION_KEY` | empty | 64 hex characters; the single-key form, key id `default`. Backups are encrypted at rest when a key is active. Keep keys outside the backup volume: without them the files cannot be opened |
-| `BACKUP_KEYS` | empty | `id:hex,…` (ids lowercase, up to 32 characters; 64 hex characters each); may be combined with `BACKUP_ENCRYPTION_KEY` (then no entry may be called `default`) |
+| `BACKUP_KEYS` | empty | `id:hex,…` (ids lowercase, up to 32 characters; 64 hex characters each). Backups are encrypted at rest when a key is active; empty stores them unencrypted. Keep keys outside the backup volume: without them the files cannot be opened |
 | `BACKUP_ACTIVE_KEY` | the only key | Key id new backups and `POST /v1/rekey` use; required when more than one key is configured |
 | `BACKUP_OWNER_URLS` | empty | `id=url,…` base URL of the service owning a database source; a live restore asks its `/health` (2 s) and refuses while it answers (`https` only, `http` with `ALLOW_INSECURE_URLS=true`) |
 | `DRILL_INTERVAL_HOURS` | `24` | Restore drill of the newest backup per source; `0` = off |
+| `CHECK_TIMEOUT_MS` | `600000` | Time limit of one integrity check or drill row count (ms, or `30s`/`10m`); 1 s to 24 h |
 | `BACKUP_DIR`, `RESTORE_DIR` | `./data/backups`, `./data/restores` | Created 0700; files 0600 |
 | `BACKUP_INTERVAL_MIN` | `360` | Minutes between scheduled backups; `0` = manual only |
 | `RETENTION_COUNT`, `RETENTION_DAYS` | `14`, `30` | Kept per source; `0` days = no age limit |

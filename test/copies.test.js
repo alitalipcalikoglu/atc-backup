@@ -13,7 +13,7 @@ test('restore from media: the copy is downloaded, checked against the record and
   const w = workspace();
   t.after(w.cleanup);
   const media = fakeMedia();
-  const { service, store } = testService(w.dir, { BACKUP_ENCRYPTION_KEY: KEY }, { media });
+  const { service, store } = testService(w.dir, { BACKUP_KEYS: `default:${KEY}` }, { media });
   const b = await service.run('app', { trigger: 'manual', by: 'x' });
   assert.deepEqual([b.copy_status, b.media_id], ['stored', 'm1']);
   rmSync(service.pathOf(b));
