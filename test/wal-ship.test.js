@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Config, ConfigError } from '../src/config.js';
@@ -61,6 +62,56 @@ test('WAL shipping: checkpoint, whole-frame copies into numbered segments with a
   const s4 = await shipper.ship('app');
   assert.equal(s4?.seq, 4);
   assert.equal(existsSync(join(ship, 'app', '000000000004.wal')), true);
+});
+
+test('WAL segments over a snapshot: every generation in order rolls forward; the newest segment alone corrupts the copy (as documented)', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const ship = join(w.dir, 'ship');
+  const { service, config } = testService(w.dir, { WAL_SHIP_DIR: ship, WAL_SHIP_SOURCES: 'app' });
+  const shipper = new WalShipper({ walShip: /** @type {any} */ (config.walShip), sources: config.sources, service });
+  const app = w.live.app;
+  app.exec('PRAGMA wal_autocheckpoint = 0; CREATE INDEX items_name ON items (name)');
+  const write = (/** @type {string} */ tag, /** @type {number} */ n) => {
+    const s = app.prepare('INSERT INTO items (name) VALUES (?)');
+    app.exec('BEGIN');
+    for (let i = 0; i < n; i++) s.run(`${tag}-${i % 40}-${'x'.repeat(300)}`);
+    app.exec('COMMIT');
+  };
+  write('base', 1000);
+  const snap = await service.run('app', { trigger: 'manual', by: 'x' });
+  assert.equal(snap.status, 'ok');
+  write('a', 800);
+  const g1 = await shipper.ship('app');
+  write('b', 200); // the first write after a complete checkpoint starts a new WAL generation
+  const g2 = await shipper.ship('app');
+  assert.ok(g1 && g2);
+  assert.equal(g2.checkpointSeq, g1.checkpointSeq + 1, 'generations are numbered consecutively by checkpointSeq');
+  assert.notEqual(g2.salt1, g1.salt1);
+
+  /** Snapshot copy with the given segments applied one after the other, as the README tells an operator to. @param {string} name @param {import('../src/domain/wal-shipper.js').WalSegment[]} segs */
+  const restore = (name, segs) => {
+    const file = join(w.dir, `${name}.db`);
+    copyFileSync(service.pathOf(service.get(snap.id)), file);
+    for (const s of segs) {
+      copyFileSync(join(ship, 'app', s.file), `${file}-wal`);
+      const db = new DatabaseSync(file);
+      try { db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get(); } catch (err) { return { check: err instanceof Error ? err.message : String(err), rows: [] }; } finally { db.close(); }
+    }
+    const db = new DatabaseSync(file);
+    try {
+      const check = String(db.prepare('PRAGMA integrity_check').get()?.integrity_check);
+      const rows = db.prepare("SELECT substr(name, 1, instr(name, '-') - 1) AS tag, count(*) AS n FROM items GROUP BY tag ORDER BY tag").all().map((r) => `${r.tag}:${r.n}`);
+      return { check, rows };
+    } catch (err) {
+      return { check: err instanceof Error ? err.message : String(err), rows: [] };
+    } finally {
+      db.close();
+    }
+  };
+  assert.deepEqual(restore('chain', [g1, g2]), { check: 'ok', rows: ['a:800', 'app:2', 'b:200', 'base:1000'] });
+  const skipped = restore('newest-only', [g2]);
+  assert.notEqual(skipped.check, 'ok', 'a skipped generation is not harmless: SQLite applies the frames and the copy is damaged');
 });
 
 test('API: GET /v1/sources/:id/wal pages segments newest first; INVALID_CURSOR; sources without shipping are a conflict', async (t) => {

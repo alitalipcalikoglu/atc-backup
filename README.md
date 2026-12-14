@@ -130,7 +130,7 @@ test/                      node:test suites
 - Databases other than SQLite, and files on other hosts (mount them; there is no agent). Trees are archived by the system `tar`, so a very large tree takes proportionally long and is a full copy each time.
 - Removing an old key while backups still use it: `POST /v1/rekey` must report no `failed` entries first.
 - Incremental or deduplicated tree backups: every tree backup is a full archive.
-- Point-in-time recovery between backups. WAL shipping copies WAL segments for a standby; nothing replays them, there is no target time, and a segment is only meaningful on top of a snapshot of the same WAL generation (`checkpointSeq`, salts). Applying them is a manual step.
+- Point-in-time recovery between backups. WAL shipping copies WAL segments for a standby; nothing replays them, there is no target time, and segments roll a snapshot forward only when applied by hand, the newest segment of every WAL generation since the snapshot in `checkpointSeq` order; a skipped generation damages the copy instead of leaving it unchanged (see [examples/wal-shipping.md](examples/wal-shipping.md)).
 - Stopping and starting the owning service around a live restore; the operator does that.
 
 ## Events
@@ -156,6 +156,10 @@ Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_even
 ## Backup / restore
 
 Of this service: `DB_PATH` holds only records; the data is the files in `BACKUP_DIR` (and their atc-media copies). Of the sources: [examples/restore.md](examples/restore.md).
+
+## Verification
+
+v1.44 failover drill on one host (a second instance shipping `atc-shortlink`'s WAL every 5 s, `npm run standby` against the primary, owner stopped): the snapshot rolled forward with the newest segment of every generation since it, in order, passed `PRAGMA integrity_check` and held every row written up to the last shipped round; rows written after that round (3.5 s of writes) were lost. Applying only the newest segment, as this README used to describe, damaged the copy, so the procedure in [examples/wal-shipping.md](examples/wal-shipping.md) now names every generation.
 
 ## License
 
