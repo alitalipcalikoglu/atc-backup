@@ -15,6 +15,9 @@ export class BackupStore {
       copyQueue: raw.prepare('UPDATE backups SET copy_status = \'pending\', copy_attempts = 0, copy_next_at = ?, media_id = NULL, media_error = ? WHERE id = ?'),
       copyStored: raw.prepare('UPDATE backups SET copy_status = \'stored\', copy_attempts = copy_attempts + 1, copy_next_at = NULL, media_id = ?, media_error = NULL WHERE id = ?'),
       copyFailed: raw.prepare('UPDATE backups SET copy_status = ?, copy_attempts = copy_attempts + 1, copy_next_at = ?, media_id = NULL, media_error = ? WHERE id = ?'),
+      copyNone: raw.prepare('UPDATE backups SET copy_status = NULL, copy_attempts = 0, copy_next_at = NULL, media_id = NULL, media_error = ? WHERE id = ?'),
+      copiedHashes: raw.prepare('SELECT sha256 FROM backups WHERE copy_status = \'stored\' AND sha256 IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT ?'),
+      byMediaId: raw.prepare('SELECT 1 AS n FROM backups WHERE media_id = ? LIMIT 1'),
       copyDue: raw.prepare('SELECT * FROM backups WHERE copy_status = \'pending\' AND copy_next_at <= ? AND status = \'ok\' ORDER BY copy_next_at, id LIMIT ?'),
       drill: raw.prepare('UPDATE backups SET drill_at = ?, drill_ok = ?, drill_detail = ? WHERE id = ?'),
       lastDrill: raw.prepare('SELECT MAX(drill_at) AS at FROM backups WHERE source = ?'),
@@ -34,7 +37,11 @@ export class BackupStore {
           SUM(CASE WHEN status = 'ok' THEN size ELSE 0 END) AS bytes
         FROM backups GROUP BY source`),
       lastOf: raw.prepare('SELECT * FROM backups WHERE source = ? AND status != \'running\' ORDER BY started_at DESC, id DESC LIMIT 1'),
-      lastScheduledOf: raw.prepare('SELECT MAX(started_at) AS at FROM backups WHERE source = ? AND trigger != \'pre-restore\''),
+      lastAttempt: raw.prepare('SELECT status, started_at, finished_at FROM backups WHERE source = ? AND trigger != \'pre-restore\' ORDER BY started_at DESC, id DESC LIMIT 1'),
+      failuresInARow: raw.prepare(`SELECT COUNT(*) AS n FROM backups WHERE source = ?1 AND status = 'failed' AND trigger != 'pre-restore'
+        AND started_at > COALESCE((SELECT MAX(started_at) FROM backups WHERE source = ?1 AND status = 'ok' AND trigger != 'pre-restore'), -1)`),
+      importRow: raw.prepare(`INSERT INTO backups (id, source, status, trigger, created_by, started_at, finished_at, file, size, sha256, pages, format, encrypted, key_id)
+        VALUES (?, ?, 'ok', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`),
     };
     this.raw = raw;
   }
@@ -59,6 +66,15 @@ export class BackupStore {
 
   /** Queue a fresh copy to atc-media, due at `at`. @param {string} id @param {number} at @param {string|null} [reason] */
   copyQueue(id, at, reason = null) { this.stmt.copyQueue.run(at, reason ? reason.slice(0, 500) : null, id); }
+
+  /** No copy is wanted (excluded source) or possible (`reason`). @param {string} id @param {string|null} reason */
+  copyNone(id, reason) { this.stmt.copyNone.run(reason, id); }
+
+  /** SHA-256 of the newest backups with a stored copy. @param {number} limit @returns {string[]} */
+  copiedHashes(limit) { return this.stmt.copiedHashes.all(limit).map((r) => String(r.sha256)); }
+
+  /** True when a record points at this atc-media file. @param {string} mediaId */
+  hasMediaId(mediaId) { return this.stmt.byMediaId.get(mediaId) !== undefined; }
 
   /** @param {string} id @param {string} mediaId */
   copyStored(id, mediaId) { this.stmt.copyStored.run(mediaId, id); }
@@ -105,8 +121,23 @@ export class BackupStore {
   /** @param {string} source @returns {BackupRow|undefined} */
   lastOf(source) { return /** @type {any} */ (this.stmt.lastOf.get(source)); }
 
-  /** Start of the newest non-safety attempt, which the schedule counts from. @param {string} source @returns {number|null} */
-  lastAttemptAt(source) { const at = this.stmt.lastScheduledOf.get(source)?.at; return at === null || at === undefined ? null : Number(at); }
+  /** The newest non-safety attempt, which the schedule counts from. @param {string} source @returns {{ failed: boolean, startedAt: number, finishedAt: number|null }|null} */
+  lastAttempt(source) {
+    const r = this.stmt.lastAttempt.get(source);
+    return r ? { failed: r.status === 'failed', startedAt: Number(r.started_at), finishedAt: r.finished_at === null ? null : Number(r.finished_at) } : null;
+  }
+
+  /** Failed non-safety attempts since the newest successful one. @param {string} source */
+  failuresInARow(source) { return Number(this.stmt.failuresInARow.get(source)?.n ?? 0); }
+
+  /**
+   * Register a backup file found on disk; an existing record is never touched. Its checks start empty: the
+   * import compared the checksum, nothing has opened the content yet.
+   * @param {import('../types.js').ImportRow} b @returns {boolean} false when a record with this id exists
+   */
+  importRow(b) {
+    return Number(this.stmt.importRow.run(b.id, b.source, b.trigger, b.created_by, b.started_at, b.finished_at, b.file, b.size, b.sha256, b.pages, b.format, b.key_id === null ? 0 : 1, b.key_id).changes) === 1;
+  }
 
   /** @returns {Map<string, { lastAt: number, lastOkAt: number|null, okCount: number, bytes: number }>} */
   summary() {
@@ -115,7 +146,7 @@ export class BackupStore {
 
   /**
    * Newest first, keyset paged on (started_at, id).
-   * @param {{ sources: string[]|null, source?: string, status?: string, before?: { at: number, id: string }, limit: number }} q
+   * @param {{ sources: string[]|null, source?: string, status?: string, safety?: boolean, before?: { at: number, id: string }, limit: number }} q
    * @returns {BackupRow[]}
    */
   list(q) {
@@ -124,6 +155,7 @@ export class BackupStore {
     if (q.sources) { where.push(`source IN (${q.sources.map(() => '?').join(', ') || 'NULL'})`); args.push(...q.sources); }
     if (q.source) { where.push('source = ?'); args.push(q.source); }
     if (q.status) { where.push('status = ?'); args.push(q.status); }
+    if (q.safety !== undefined) where.push(`trigger ${q.safety ? '=' : '!='} 'pre-restore'`);
     if (q.before) { where.push('(started_at < ? OR (started_at = ? AND id < ?))'); args.push(q.before.at, q.before.at, q.before.id); }
     const sql = `SELECT * FROM backups ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY started_at DESC, id DESC LIMIT ?`;
     // Dynamic WHERE: prepared per call, never cached.

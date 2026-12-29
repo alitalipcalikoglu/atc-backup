@@ -87,7 +87,7 @@ test('rekey: recover() removes the duplicate a crash left during re-encryption, 
   writeFileSync(join(dir, 'logs-20260101T000000Z-0123abcd.db'), 'another source name');
   writeFileSync(join(dir, 'app-20260101T000000Z-0123abcd.db.enc'), 'a backup no record knows (a lost DB_PATH)');
   await service.recover();
-  assert.deepEqual(readdirSync(dir).sort(), [String(a.file), 'app-20260101T000000Z-0123abcd.db.enc', 'logs-20260101T000000Z-0123abcd.db', 'notes.txt'].sort(), 'only the duplicate of a named backup goes');
+  assert.deepEqual(readdirSync(dir).sort(), [String(a.file), `${a.file}.json`, 'app-20260101T000000Z-0123abcd.db.enc', 'logs-20260101T000000Z-0123abcd.db', 'notes.txt'].sort(), 'only the duplicate of a named backup goes');
   // A crash after the record moved to the new file but before the old one went: the old one goes.
   const a2 = BackupService.rekeyName(String(a.file), 'k2');
   writeFileSync(join(dir, a2), 'new');

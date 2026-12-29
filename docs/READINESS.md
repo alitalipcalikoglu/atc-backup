@@ -3,10 +3,11 @@
 ## Purpose
 Scheduled online backups of the platform's SQLite data files: consistent copies taken while the
 owning service runs, integrity-checked and checksummed, with retention, download, verify, restore to
-a file, guarded live restore and optional off-host copies in atc-media.
+a file, guarded live restore and optional second copies in atc-media (off this host only when that atc-media
+stores its files elsewhere).
 
 ## Dependencies
-Read access to the source files (same host or mounted volumes). `atc-media` (optional, off-host
+Read access to the source files (same host or mounted volumes). `atc-media` (optional, second
 copies), `atc-audit` (optional, audit events), `atc-webhook-out` (optional, `ops.backup.failed`,
 `ops.backup.stale` and `backup.completed` events through a publish-role key, best effort from a
 bounded in-memory queue), the owners' `/health` from `BACKUP_OWNER_URLS` (optional, asked before a live
@@ -16,7 +17,8 @@ service's newest verified snapshot (atc-stack README, "High availability").
 
 ## Persistence
 Own records in SQLite at `DB_PATH` (`./data/backup.db`; Docker `/data/backup.db`), WAL, one table
-`backups`. Backup files in `BACKUP_DIR/<source>/` (0700 folders, 0600 files), restores in
+`backups`. Backup files in `BACKUP_DIR/<source>/` (0700 folders, 0600 files), each with its manifest
+`<file>.json` from which `POST /v1/import` rebuilds a lost record, restores in
 `RESTORE_DIR`, shipped WAL segments in `WAL_SHIP_DIR/<source>/` with `manifest.json` (optional).
 Migrations: two (1: the `backups` table; 2: copy state `copy_status`/`copy_attempts`/`copy_next_at` and
 `key_id`, filled from the old media columns, encrypted rows get key id `default`), by `user_version`,
@@ -53,14 +55,18 @@ One backup or restore at a time. `PAGES_PER_STEP` 100 000 pages per backup step,
 16 KiB, `RATE_LIMIT_MAX` 600/min per key, last 50 failed attempts kept per source.
 
 ## Timeouts
-`MEDIA_TIMEOUT_MS` 120 s per upload, download or listing page. Owner `/health` probe 2 s. Backups have no
-timeout; they end when the copy is complete.
+`MEDIA_TIMEOUT_MS` 120 s per upload, download or listing page. Owner `/health` probe 2 s. One backup
+(copy or `tar`, check, encryption, checksum) ends after `BACKUP_TIMEOUT_MS` (1 h) as `failed`, so no source
+can hold the serial queue for good.
 
 ## Retry policy
-None inside a run. A failed scheduled backup is retried at the next interval. A failed copy to atc-media
+None inside a run. A failed scheduled backup is retried 5 min after it ended, doubling with
+each further failure up to the interval. A failed copy to atc-media
 stays `pending` and the worker (every `TICK_MS`) retries it after 60 s, doubling up to 1 h, until
 `COPY_RETRY_MAX` (5) retries have failed (`failed`, `ops.backup.failed` stage `copy`); `POST
 /v1/backups/:id/copy` retries on demand, `POST /v1/reconcile` re-queues copies missing in atc-media.
+Copies of sources in `MEDIA_COPY_EXCLUDE`, and of a tree found to hold the receiving atc-media's own
+storage, are never attempted.
 
 ## Idempotency
 A source runs one backup at a time (`409 BUSY`). Backup, verify, drill and restore honour
@@ -74,7 +80,8 @@ the README.
 
 ## Metrics
 `backup_last_success_timestamp_seconds{source}`, `backup_last_ok{source}`, `backup_stored{source}`,
-`backup_stored_bytes{source}`, `backup_process_uptime_seconds`. Scoped keys see only their sources.
+`backup_stored_bytes{source}`, `backup_last_drill_ok{source}`, `backup_media_copy_refused{source}`,
+`backup_process_uptime_seconds`, `events_publish_*`, `audit_forward_*` (with `audit_forward_refused_status`). Scoped keys see only their sources.
 
 ## Logging / tracing
 Fastify request logs with request id and trace context, `authorization` redacted; database contents
@@ -88,17 +95,25 @@ configuration; the API never takes a path. Restore targets are plain file names 
 is not running (its `/health` does not answer and a `BEGIN IMMEDIATE` probe with `busy_timeout = 0`, rolled
 back at once, finds no writer; `force` overrides) and takes a safety backup first. Encryption keys are
 picked by the key id on each record; `POST /v1/rekey` (unscoped admin) re-encrypts crash-safely. Media
-downloads only ever contact `MEDIA_URL`.
+downloads only ever contact `MEDIA_URL`. An import trusts nothing on disk: names, folders, links, every
+manifest field, size and SHA-256 are checked, and existing records are never changed.
 
 ## Scaling model
 **B — single-node stateful.** One process per `DB_PATH` and per host whose files it reads.
 
 ## Known failure modes
-- A source written to constantly during a small `PAGES_PER_STEP`: the copy restarts and takes long.
+- A WAL source written to constantly: the copy reads one snapshot and is not disturbed; the owner's WAL
+  cannot be reset until the copy ends, so it grows for that time. A source with a rollback journal has no such
+  snapshot: the copy restarts with every commit and ends at `BACKUP_TIMEOUT_MS`.
+- The service's own database lost: backups go on into an empty one, old files stay; `POST /v1/import`
+  registers them from their manifests, `POST /v1/reconcile` then adopts their copies.
+- A tree that holds the storage of the receiving atc-media: its copies are refused (log, `ops.backup.failed`,
+  `mediaCopy: self-containing`); add it to `MEDIA_COPY_EXCLUDE`.
 - Disk full: the backup fails, its partial file is removed, earlier backups stay.
 - A live restore while the owning service still runs: that service keeps its old file open and its
   writes go to the replaced file. The guard catches it through `/health` (`BACKUP_OWNER_URLS`) or a write
   in progress; an idle owner without `BACKUP_OWNER_URLS` is not detected. Stop it first.
 - A key removed while backups still use it: those backups answer `400 KEY_UNKNOWN`; keep old keys until
   `POST /v1/rekey` reports no failures.
-- atc-media losing a copy: found by `POST /v1/reconcile`, re-queued; orphans are reported, never deleted.
+- atc-media losing a copy: found by `POST /v1/reconcile`, re-queued; orphans are reported and
+  deleted only when named in `deleteOrphans`.

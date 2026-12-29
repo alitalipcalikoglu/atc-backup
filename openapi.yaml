@@ -10,7 +10,8 @@ info:
     always kept). Restores write to a new file in `RESTORE_DIR`; replacing a live database needs
     `ALLOW_LIVE_RESTORE=true`, `confirm` set to the source id, an owner that is not running (or
     `force`), and takes a safety backup first. Copies in atc-media are retried with backoff,
-    reconciled on demand and can be restored from; encryption keys rotate (`POST /v1/rekey`);
+    reconciled on demand and can be restored from; backup files found on disk without a record are
+    registered again from their manifests (`POST /v1/import`); encryption keys rotate (`POST /v1/rekey`);
     downloads resume with `Range`; database WALs can be shipped to a standby directory.
 
 
@@ -185,6 +186,7 @@ paths:
       parameters:
         - { name: source, in: query, schema: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" } }
         - { name: status, in: query, schema: { type: string, enum: [running, ok, failed] } }
+        - { name: safety, in: query, schema: { type: string, enum: ["true", "false"] }, description: "`true`: only the `pre-restore` safety copies; `false`: everything but them (what a standby pulls from)." }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
         - { name: cursor, in: query, schema: { type: string, minLength: 1, maxLength: 512 }, description: "Opaque `nextCursor` of the previous page." }
       responses:
@@ -387,7 +389,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { description: "`INVALID_STATE`: media is off, the backup is not `ok`, or its copy is already stored.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "`INVALID_STATE`: media is off, the source is in `MEDIA_COPY_EXCLUDE`, the tree holds the receiving atc-media's own storage, the backup is not `ok`, or its copy is already stored.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "503": { $ref: "#/components/responses/ShuttingDown" }
 
   /v1/reconcile:
@@ -395,9 +397,59 @@ paths:
       operationId: atc-backup.copies.reconcile
       summary: Compare the records with atc-media (admin, unscoped key)
       description: >
-        Lists every file of this service's atc-media key. A stored copy atc-media no longer has (or has with
-        another size) and a copy that gave up are queued again; files no record names are reported as
-        orphans. Nothing is deleted on either side. Id lists are cut at 100; the counts are complete.
+        Lists every file of this service's atc-media key. A backup without a stored copy adopts a file with its
+        name, size and SHA-256 that no record names; otherwise a stored copy atc-media no longer has (or has
+        with another size) and a copy that gave up are queued again. Backups of sources that are not copied are
+        left alone. Files no record names are reported as orphans; those listed in `deleteOrphans` are deleted,
+        unless the file is not named like a backup, a record names it by then, or its backup lies unregistered in
+        BACKUP_DIR. Nothing is deleted without being named. Id lists are cut at 100; the counts are complete.
+      tags: [backups]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                deleteOrphans: { type: array, minItems: 1, maxItems: 100, uniqueItems: true, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: File ids from `orphanFiles` of an earlier answer. }
+      responses:
+        "200":
+          description: Result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checked, mediaFiles, stored, adopted, requeued, requeuedIds, orphans, orphanFiles, orphansDeleted, orphansKept]
+                properties:
+                  checked: { type: integer, description: Successful backups compared. }
+                  mediaFiles: { type: integer }
+                  stored: { type: integer, description: "Backups whose copy is present, adopted ones included." }
+                  adopted: { type: integer, description: Records pointed at a matching file no record named. }
+                  requeued: { type: integer }
+                  requeuedIds: { type: array, items: { $ref: "#/components/schemas/BackupId" } }
+                  orphans: { type: integer, description: Left after the deletions. }
+                  orphanFiles: { type: array, items: { type: object, required: [id, name, size], properties: { id: { type: string }, name: { type: string }, size: { type: integer } } } }
+                  orphansDeleted: { type: array, items: { type: string } }
+                  orphansKept: { type: array, items: { type: object, required: [id, reason], properties: { id: { type: string }, reason: { type: string } } }, description: Named files that were not deleted. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: "`FORBIDDEN`: role, or a source-scoped key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "`INVALID_STATE`: media is off.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "502": { $ref: "#/components/responses/MediaError" }
+        "503": { $ref: "#/components/responses/ShuttingDown" }
+
+  /v1/import:
+    post:
+      operationId: atc-backup.backups.import
+      summary: Register backup files that have no record (admin, unscoped key)
+      description: >
+        The way back after this service lost its own database: every backup file in the folders of the configured
+        sources that no record names is registered again, under its old id, from the manifest beside it
+        (`<file>.json`). Nothing on disk is trusted: the file must be a regular one, the manifest valid in every
+        field and in agreement with the file name and folder, size and SHA-256 must match. Existing records are
+        never changed and no file is moved or deleted. Files are hashed one at a time in the backup queue, so the
+        call can take minutes. Lists are cut at 100; the counts are complete.
       tags: [backups]
       responses:
         "200":
@@ -406,19 +458,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [checked, mediaFiles, stored, requeued, requeuedIds, orphans, orphanFiles]
+                required: [files, registered, imported, importedIds, skipped, skippedFiles, interrupted]
                 properties:
-                  checked: { type: integer, description: Successful backups compared. }
-                  mediaFiles: { type: integer }
-                  stored: { type: integer, description: Backups whose copy is present. }
-                  requeued: { type: integer }
-                  requeuedIds: { type: array, items: { $ref: "#/components/schemas/BackupId" } }
-                  orphans: { type: integer }
-                  orphanFiles: { type: array, items: { type: object, required: [id, name, size], properties: { id: { type: string }, name: { type: string }, size: { type: integer } } } }
+                  files: { type: integer, description: Backup files looked at. }
+                  registered: { type: integer, description: Files a record names already. }
+                  imported: { type: integer }
+                  importedIds: { type: array, items: { $ref: "#/components/schemas/BackupId" } }
+                  skipped: { type: integer }
+                  skippedFiles: { type: array, items: { type: object, required: [source, file, reason], properties: { source: { type: string }, file: { type: string }, reason: { type: string } } } }
+                  interrupted: { type: boolean, description: Shutdown stopped the run between two files. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { description: "`FORBIDDEN`: role, or a source-scoped key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "409": { description: "`INVALID_STATE`: media is off.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "502": { $ref: "#/components/responses/MediaError" }
+        "409": { description: "`BUSY`: an import is running.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "503": { $ref: "#/components/responses/ShuttingDown" }
 
   /v1/rekey:
@@ -464,7 +515,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [sources, backups, bytes, failing, stale, running, intervalMin, retentionCount, retentionDays, media, liveRestore, encrypted, drillIntervalHours, drillFailing]
+                required: [sources, backups, bytes, failing, stale, running, intervalMin, retentionCount, retentionDays, media, liveRestore, encrypted, drillIntervalHours, mediaCopyRefused, drillFailing]
                 properties:
                   sources: { type: integer }
                   backups: { type: integer, description: Successful backups kept. }
@@ -479,6 +530,7 @@ paths:
                   liveRestore: { type: boolean }
                   encrypted: { type: boolean, description: New backups are encrypted at rest (BACKUP_KEYS). }
                   drillIntervalHours: { type: integer }
+                  mediaCopyRefused: { type: array, items: { type: string }, description: "Trees whose copies are refused because they hold the receiving atc-media's own storage (see `MEDIA_COPY_EXCLUDE`)." }
                   drillFailing: { type: array, items: { type: string }, description: Sources whose newest restore drill failed. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -552,7 +604,7 @@ components:
         media: { type: [object, "null"], properties: { fileId: { type: [string, "null"] }, error: { type: [string, "null"] } } }
         copy:
           type: [object, "null"]
-          description: The copy in atc-media; null when none was attempted (media off, or a backup older than the media setting).
+          description: The copy in atc-media; null when there is none (media off, a source that is not copied, or a backup older than the media setting); a refused copy says why in `media.error`.
           properties:
             status: { type: string, enum: [pending, stored, failed], description: "`pending`: queued or waiting for its next retry; `failed`: COPY_RETRY_MAX retries failed." }
             attempts: { type: integer }
@@ -588,4 +640,5 @@ components:
         lastOkAt: { type: [string, "null"], format: date-time }
         backups: { type: integer }
         bytes: { type: integer }
-        nextDueAt: { type: [string, "null"], format: date-time }
+        nextDueAt: { type: [string, "null"], format: date-time, description: "One interval after the newest attempt, or, when that failed, 5 min after it ended, doubling with each further failure up to the interval. Null when manual only." }
+        mediaCopy: { type: string, enum: ["off", "on", excluded, self-containing], description: "Whether backups are copied to atc-media: `off` (no MEDIA_URL), `on`, `excluded` (MEDIA_COPY_EXCLUDE) or `self-containing` (refused: the tree holds the receiving atc-media's own storage)." }

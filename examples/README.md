@@ -10,7 +10,8 @@ Scenario-driven walkthroughs of every feature. Requests to `/v1/*` need `Authori
 | [Download and verify](download-and-verify.md) | Downloading with the checksum, resuming with `Range`, re-checking a stored backup |
 | [Restore](restore.md) | Restoring to a file, overwrite, the guarded live restore (`OWNER_RUNNING`, `force`), restoring the atc-media copy |
 | [Trees, encryption and restore drills](trees-encryption-drills.md) | Backing up directories and key files, encrypting at rest, proving that a backup restores |
-| [Off-host copies in atc-media](media-copies.md) | Uploading each backup to atc-media, retries with backoff, copy on demand, reconcile |
+| [Copies in atc-media](media-copies.md) | Uploading each backup to atc-media, retries with backoff, copy on demand, reconcile, deleting orphans, sources that are not copied |
+| [Import](import.md) | Registering the files in `BACKUP_DIR` again after the service lost its own database |
 | [Key rotation](key-rotation.md) | `BACKUP_KEYS`, `BACKUP_ACTIVE_KEY`, re-encrypting old backups with `POST /v1/rekey` |
 | [WAL shipping](wal-shipping.md) | Shipping database WAL segments to a standby directory, listing them |
 | [Warm standby](standby.md) | Pulling verified snapshots to a second host, promoting it |

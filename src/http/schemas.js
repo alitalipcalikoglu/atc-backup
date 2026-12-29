@@ -10,6 +10,7 @@ export class Schemas {
     properties: {
       source: Schemas.source,
       status: { type: 'string', enum: ['running', 'ok', 'failed'] },
+      safety: { type: 'string', enum: ['true', 'false'] },
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
       cursor: { type: 'string', minLength: 1, maxLength: 512 },
     },
@@ -24,6 +25,10 @@ export class Schemas {
       force: { type: 'boolean' },
       from: { type: 'string', enum: ['local', 'media'] },
     },
+  };
+  static reconcile = {
+    type: ['object', 'null'], additionalProperties: false,
+    properties: { deleteOrphans: { type: 'array', minItems: 1, maxItems: 100, uniqueItems: true, items: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' } } },
   };
   static walQuery = {
     type: 'object', additionalProperties: false,

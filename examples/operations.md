@@ -8,7 +8,7 @@ bk $BACKUP/v1/stats
 
 ```json
 { "sources": 15, "backups": 120, "bytes": 31457280, "failing": [], "stale": ["atc-geo"], "running": [],
-  "intervalMin": 360, "retentionCount": 14, "retentionDays": 30, "media": false, "liveRestore": false }
+  "intervalMin": 360, "retentionCount": 14, "retentionDays": 30, "media": false, "mediaCopyRefused": [], "liveRestore": false }
 ```
 
 `failing`: the newest attempt failed. `stale`: no good backup within two intervals (a source that never succeeded counts from the service start, the same rule as the `ops.backup.stale` event). Alert on either.
@@ -26,4 +26,5 @@ docker run -p 3017:3017 --env-file .env -v atc-backup-data:/data \
 
 Pitfalls:
 - A read-only mount works for backups (SQLite reads the WAL through the existing `-shm`), but a live restore needs write access.
-- Keep `BACKUP_DIR` on a different disk than the sources, or enable the atc-media copies.
+- The service's own database lost: start it again and call `POST /v1/import` ([import.md](import.md)).
+- Keep `BACKUP_DIR` on a different disk than the sources, or enable the copies to an atc-media whose files are on another disk or host.

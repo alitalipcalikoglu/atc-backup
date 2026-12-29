@@ -17,13 +17,15 @@ bk $BACKUP/v1/sources
 { "items": [
   { "id": "atc-auth", "file": "auth.db", "exists": true, "size": 245760, "running": false,
     "lastBackup": { "id": "bk_m1x2y3z4a1b2c3d4e5f60718", "status": "ok", "trigger": "schedule", "size": 241664, "...": "..." },
-    "lastOkAt": "2026-10-14T06:00:00.000Z", "backups": 9, "bytes": 2174976, "nextDueAt": "2026-10-14T12:00:00.000Z" }
+    "lastOkAt": "2026-10-14T06:00:00.000Z", "backups": 9, "bytes": 2174976, "nextDueAt": "2026-10-14T12:00:00.000Z", "mediaCopy": "on" }
 ] }
 ```
 
 What to expect:
 - The scheduler looks for due sources every `TICK_MS` (60 s) and once right after start, so a source never backed up is backed up at once.
-- `nextDueAt` counts from the start of the newest attempt, failed ones included; a failing source is retried once per interval, not in a loop.
+- `nextDueAt` is one interval after the start of the newest attempt. When that attempt failed, it is 5 min after it ended, then 10, 20 … up to the interval, until one succeeds.
+- A backup that takes longer than `BACKUP_TIMEOUT_MS` (1 h) fails with `the backup took longer than … ms (BACKUP_TIMEOUT_MS)`; the others go on. Raise it for very large trees.
+- `mediaCopy` says whether the source's backups are copied to atc-media: `off`, `on`, `excluded` or `self-containing` (see [media-copies.md](media-copies.md#sources-that-are-not-copied)).
 - `file` is only the base name. Full paths are never returned.
 
 Pitfalls:

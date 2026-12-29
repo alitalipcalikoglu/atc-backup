@@ -50,6 +50,7 @@ export class Application {
     this.service.logger = app.log;
     if (this.walShipper) this.walShipper.logger = app.log;
     await this.service.recover();
+    await this.service.probeTrees();
     let ticking = false;
     const tick = () => {
       if (ticking) return;

@@ -19,7 +19,7 @@ npm run standby -- atc-auth /srv/atc-auth/data/auth.db
 
 What it does, per run:
 
-1. Asks the primary for the newest successful backup of the source (`GET /v1/backups?source=…&status=ok&limit=1`).
+1. Asks the primary for the newest successful backup of the source (`GET /v1/backups?source=…&status=ok&safety=false&limit=1`). `pre-restore` safety copies are left out: they hold the state a live restore on the primary replaced.
 2. Skips everything when `<target>.standby.json` already names that backup.
 3. Downloads it (abandoned after 30 minutes, or as soon as it grows past the size the primary recorded), compares the SHA-256 with the one the primary recorded, decrypts it when needed, and runs `PRAGMA integrity_check`.
 4. Removes a stale `-wal`/`-shm`, renames the file into place, and writes `<target>.standby.json` (backup id, checksum, times).
@@ -37,6 +37,7 @@ When the old primary comes back, keep it stopped. Rebuild it as the new standby 
 
 ## Pitfalls
 
+- After a live restore on the primary, the newest regular backup may still be from before it. Take one right away (`POST /v1/sources/:id/backups`), so the standby pulls the restored state.
 - Directory sources (a source path that is a folder, such as atc-media's local `files` or atc-auth's `keys`) are `tar.gz` trees; the puller refuses them. Download them (`GET /v1/backups/:id/download`) and unpack them by hand, or keep them on shared storage (atc-media with S3 storage needs neither).
 - Writes made after the last snapshot are lost on promotion; shorten `BACKUP_INTERVAL_MIN` to shrink that window.
 - The standby's `.env` must carry the same secrets as the primary (API keys, `TOTP`/sealing keys, JWT keys), or clients and stored secrets stop working after promotion.

@@ -83,7 +83,7 @@ export function fakeMedia() {
       writeFileSync(dest, f.buf, { mode: 0o600 });
       return { size: f.buf.length, sha256: createHash('sha256').update(f.buf).digest('hex') };
     },
-    list: async function* () { for (const f of files.values()) yield { id: f.id, name: f.name, size: f.size, sha256: '' }; },
+    list: async function* () { for (const f of files.values()) yield { id: f.id, name: f.name, size: f.size, sha256: createHash('sha256').update(f.buf).digest('hex') }; },
     delete: async (/** @type {string} */ id) => { files.delete(id); },
   };
 }

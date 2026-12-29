@@ -48,7 +48,7 @@ Pitfalls:
 
 ## From the atc-media copy
 
-When the local file is lost (disk failure, a deleted `BACKUP_DIR`), restore the off-host copy:
+When the local file is lost (disk failure, a deleted `BACKUP_DIR`), restore the copy in atc-media:
 
 ```bash
 bk -X POST $BACKUP/v1/backups/bk_m1x2y3z4a1b2c3d4e5f60718/restore -d '{"target":"auth-from-media.db","from":"media"}'

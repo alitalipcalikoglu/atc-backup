@@ -1,6 +1,6 @@
 # atc-backup
 
-Scheduled online backups of the platform's SQLite data files. Each backup is taken through SQLite's backup API while the owning service keeps running, stored as one self-contained file, checked with `PRAGMA integrity_check` and recorded with its SHA-256. Retention by count and age, download with checksum, re-verify, restore to a file, a guarded live restore with a safety backup, and optional off-host copies in atc-media. HTTP only.
+Scheduled online backups of the platform's SQLite data files. Each backup is taken through SQLite's backup API from one snapshot while the owning service keeps running, stored as one self-contained file, checked with `PRAGMA integrity_check` and recorded with its SHA-256. Retention by count and age, download with checksum, re-verify, restore to a file, a guarded live restore with a safety backup, and optional second copies in atc-media (off this host only when that atc-media stores its files elsewhere). HTTP only.
 
 Runtime dependencies: `fastify`, `@fastify/rate-limit`, `@atc-web/atc-service-core`. Storage and backups use `node:sqlite` (Node 22.13+).
 
@@ -19,16 +19,19 @@ Tests and type check: `npm test`, `npm run typecheck`.
 ## Model
 
 - **Source**: `id=path` from `BACKUP_SOURCES` (the live SQLite file of another service, copied online) or from `BACKUP_TREES` (a file or directory such as media blobs or key files, packed into a `.tar.gz` by the system `tar`). Paths come only from configuration.
-- **Backup**: one attempt for one source, `status` `running`, `ok` or `failed`, `trigger` `schedule`, `manual` or `pre-restore`. An `ok` backup has a file in `BACKUP_DIR/<source>/`, its size, page count and SHA-256.
-- **Schedule**: every `BACKUP_INTERVAL_MIN` per source, counted from the newest attempt; `0` = manual only. Backups and restores run one at a time.
+- **Backup**: one attempt for one source, `status` `running`, `ok` or `failed`, `trigger` `schedule`, `manual` or `pre-restore`. An `ok` backup has a file in `BACKUP_DIR/<source>/`, its size, page count and SHA-256, and a manifest beside it (`<file>.json`).
+- **Snapshot and deadline**: the copy holds one read transaction on a WAL database, so writers go on and never restart it (a source with a rollback journal is copied without it, because the reader would lock its owner out). One backup may take `BACKUP_TIMEOUT_MS`; then it fails and the queue goes on.
+- **Import**: when this service lost its own database, `POST /v1/import` registers the files in `BACKUP_DIR` again from their manifests. Every field, name, size and checksum is checked, and existing records are never changed. See [examples/import.md](examples/import.md).
+- **Schedule**: every `BACKUP_INTERVAL_MIN` per source, counted from the newest attempt; a failed attempt is retried 5 min after it ended, doubling with each further failure up to the interval; `0` = manual only. Backups and restores run one at a time.
 - **Retention**: after each successful backup, keep the newest `RETENTION_COUNT`, drop those older than `RETENTION_DAYS`; the newest is always kept. Safety copies (`pre-restore`) are kept apart: the newest 3 per source, so a restore never evicts scheduled backups.
 - **Restore**: to `RESTORE_DIR/<target>` (a file, or a directory for a tree), or (databases only, with `ALLOW_LIVE_RESTORE=true` and `confirm`) over the live file after a safety backup. `from: "media"` restores the atc-media copy (downloaded to a temporary file, checked against the recorded size and SHA-256) when the local file is lost.
 - **Live-restore guard**: a live restore is refused with `409 OWNER_RUNNING` while the owning service runs: its `/health` (`BACKUP_OWNER_URLS`) answers, or another connection holds the database write lock (a `BEGIN IMMEDIATE` probe with `busy_timeout = 0` that rolls back at once, so it never keeps the lock). `force: true` overrides it.
 - **Encryption**: with an active key every new backup is stored AES-256-GCM encrypted (`*.enc`) and records its key id; verify, drill and restore decrypt on the fly with the key the record names; `npm run decrypt` opens a file outside the service. Keys: `BACKUP_KEYS=id:hex,…`, with `BACKUP_ACTIVE_KEY` when it lists more than one key; it is the only key setting.
 - **Key rotation**: add the new key to `BACKUP_KEYS`, make it `BACKUP_ACTIVE_KEY`, keep the old one, call `POST /v1/rekey`: every backup on another key is re-encrypted with the active one (new file `….k-<id>.enc` read back and compared before it replaces the old one; a crash leaves at most a second file of the backup, removed at the next start). When `failed` is empty, the old key can go. See [examples/key-rotation.md](examples/key-rotation.md).
-- **Off-host copies**: with `MEDIA_URL` each successful backup is copied to atc-media. A failed copy stays `pending` and a worker retries it with doubling delays (60 s up to 1 h) until `COPY_RETRY_MAX` retries have failed (`failed`); `POST /v1/backups/:id/copy` retries on demand, `POST /v1/reconcile` re-queues copies missing in atc-media and reports orphans (nothing is deleted).
+- **Copies in atc-media**: with `MEDIA_URL` each successful backup is copied to atc-media, except those of the sources in `MEDIA_COPY_EXCLUDE`. A copy is off this host only when that atc-media runs (or stores its files) on another one; an atc-media on this host protects against a deleted file, not against a lost disk or host. A failed copy stays `pending` and a worker retries it with doubling delays (60 s up to 1 h) until `COPY_RETRY_MAX` retries have failed (`failed`); `POST /v1/backups/:id/copy` retries on demand, `POST /v1/reconcile` re-queues copies missing in atc-media, adopts matching files no record names, reports orphans and deletes those named in `deleteOrphans`.
+- **Trees that hold atc-media itself**: a tree with the storage of the atc-media behind `MEDIA_URL` must be in `MEDIA_COPY_EXCLUDE`; its copies would land inside the next archive and double it every time. The service finds that out by itself (a file it uploaded shows up in the tree), refuses the copy, logs it, publishes `ops.backup.failed` (stage `upload`) and sets `mediaCopy: "self-containing"` on the source. The local backups go on.
 - **WAL shipping** (limited, for a standby): with `WAL_SHIP_DIR` every `WAL_SHIP_INTERVAL_SEC` the service runs `PRAGMA wal_checkpoint(PASSIVE)` on each shipped database and copies its `-wal` file, cut at the last whole frame, to `WAL_SHIP_DIR/<source>/<seq>.wal` with a `manifest.json`; an unchanged WAL ships nothing; the newest `WAL_SHIP_KEEP` are kept. See [examples/wal-shipping.md](examples/wal-shipping.md).
-- **Warm standby**: `npm run standby -- <source> <target-file>` on a second host pulls the newest successful snapshot from the primary (`PRIMARY_BACKUP_URL`, `PRIMARY_BACKUP_API_KEY`), checks its checksum and integrity and swaps it in; see [examples/standby.md](examples/standby.md).
+- **Warm standby**: `npm run standby -- <source> <target-file>` on a second host pulls the newest successful snapshot (never a `pre-restore` safety copy) from the primary (`PRIMARY_BACKUP_URL`, `PRIMARY_BACKUP_API_KEY`), checks its checksum and integrity and swaps it in; see [examples/standby.md](examples/standby.md).
 - **Restore drill**: every `DRILL_INTERVAL_HOURS` (24) the newest backup of each source is restored into a scratch place and read back (row counts of every table, or every archive entry); a failure publishes `ops.backup.failed`.
 - **Integrity checks off the event loop**: `PRAGMA integrity_check` (after every backup, on verify and drill) and the drill's row counts run in a short-lived child process. Shutdown kills it at once, so a huge database never holds the process past PM2's `kill_timeout`, and `CHECK_TIMEOUT_MS` (10 min) bounds one check: a database whose check takes longer fails that backup, verify or drill with a message naming the limit. Raise it for very large files.
 
@@ -40,14 +43,15 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET | `/metrics` | read | Prometheus text (only the key's sources) |
 | GET | `/v1/sources`, `/v1/sources/:id` | read | Sources with their newest backup and next due time |
 | POST | `/v1/sources/:id/backups` | write | Back up now; waits, returns the record (`ok` or `failed`) |
-| GET | `/v1/backups` | read | Newest first; `source`, `status`, `limit`, `cursor` |
+| GET | `/v1/backups` | read | Newest first; `source`, `status`, `safety` (`true` only, `false` without `pre-restore` copies), `limit`, `cursor` |
 | GET / DELETE | `/v1/backups/:id` | read / admin | One backup; delete it and its file |
 | GET | `/v1/backups/:id/download` | admin | The file, with `X-Checksum-SHA256`; one `Range: bytes=` range (`206`, `416`) |
 | POST | `/v1/backups/:id/verify` | write | Re-hash and integrity check |
 | POST | `/v1/backups/:id/drill` | write | Restore drill: unpack into a scratch place and read it back |
 | POST | `/v1/backups/:id/restore` | admin | `{ target, overwrite }` or `{ live: true, confirm, force }`; `from: "local" \| "media"` |
 | POST | `/v1/backups/:id/copy` | admin | Copy to atc-media now, with a fresh retry budget |
-| POST | `/v1/reconcile` | admin (unscoped) | Compare records with atc-media: re-queue missing copies, report orphans |
+| POST | `/v1/reconcile` | admin (unscoped) | Compare records with atc-media: re-queue missing copies, adopt matching files, report orphans; `{ deleteOrphans: [ids] }` deletes the named ones |
+| POST | `/v1/import` | admin (unscoped) | Register the backup files in `BACKUP_DIR` that have no record, from their manifests |
 | POST | `/v1/rekey` | admin (unscoped) | Re-encrypt every backup on another key with the active key: `{ keyId, reencrypted, skipped, failed, interrupted }` |
 | GET | `/v1/sources/:id/wal` | read | Shipped WAL segments, newest first; `limit`, `cursor` |
 | GET | `/v1/stats` | read | Totals, failing and stale sources |
@@ -78,10 +82,12 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 | `CHECK_TIMEOUT_MS` | `600000` | Time limit of one integrity check or drill row count (ms, or `30s`/`10m`); 1 s to 24 h |
 | `BACKUP_DIR`, `RESTORE_DIR` | `./data/backups`, `./data/restores` | Created 0700; files 0600 |
 | `BACKUP_INTERVAL_MIN` | `360` | Minutes between scheduled backups; `0` = manual only |
+| `BACKUP_TIMEOUT_MS` | `3600000` | Deadline of one backup: copy or `tar`, check, encryption and checksum together (ms, or `30m`/`2h`); 1 s to 24 h |
 | `RETENTION_COUNT`, `RETENTION_DAYS` | `14`, `30` | Kept per source; `0` days = no age limit |
 | `TICK_MS`, `PAGES_PER_STEP` | `60000`, `100000` | Scheduler check interval; SQLite pages per backup step |
 | `ALLOW_LIVE_RESTORE` | `false` | Allow replacing a source's live file |
 | `MEDIA_URL`, `MEDIA_API_KEY`, `MEDIA_TIMEOUT_MS` | empty, empty, `120000` | Copy each backup to atc-media (both or neither; `https` only, `http` with `ALLOW_INSECURE_URLS=true` for a local install). Give the service its own media key: reconcile treats every file of that key as either a copy or an orphan. The timeout bounds one whole upload or download |
+| `MEDIA_COPY_EXCLUDE` | empty | `id,…` of `BACKUP_SOURCES` / `BACKUP_TREES` ids whose backups are never copied to atc-media; an unknown id stops the start. Required in effect for a tree that holds the storage of the atc-media behind `MEDIA_URL` |
 | `COPY_RETRY_MAX` | `5` | Retries of a failed copy after the first attempt (0-50), 60 s apart doubling up to 1 h, checked every `TICK_MS` |
 | `WAL_SHIP_DIR` | empty | WAL shipping on: segments go to `<dir>/<source>/`; must lie outside `BACKUP_DIR` and `RESTORE_DIR` |
 | `WAL_SHIP_SOURCES` | every database source | Comma-separated `BACKUP_SOURCES` ids to ship (needs `WAL_SHIP_DIR`) |
@@ -94,6 +100,10 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 
 ## Breaking changes
 
+- 1.45: a tree that holds the storage of the receiving atc-media is no longer copied there; list it in `MEDIA_COPY_EXCLUDE`. Existing nested copies stay until retention removes their backups.
+- 1.45: `POST /v1/reconcile` takes a body (`deleteOrphans`) and answers `adopted`, `orphansDeleted` and `orphansKept` as well; a file that matches a backup without a copy is adopted instead of reported as an orphan.
+- 1.45: a failed scheduled backup is retried after minutes instead of a whole interval, so `nextDueAt` of a failing source is earlier; a backup that takes longer than `BACKUP_TIMEOUT_MS` (1 h) fails.
+- 1.45: `BACKUP_DIR` holds a `<file>.json` manifest beside every backup file.
 - 1.34: API keys use the platform roles `read`, `write`, `readwrite` (default when the role is omitted; a key without a role was rejected before) and `admin`. Running, verifying and drilling a backup now need `write`; downloading, restoring and deleting still need `admin`. Existing `read` and `admin` keys keep working unchanged.
 - 1.41: a live restore is refused with `409 OWNER_RUNNING` while the owner's `/health` (`BACKUP_OWNER_URLS`) answers or a connection holds the database write lock; pass `force: true` to restore anyway.
 - 1.41: verify, restore and rekey of a backup whose key id is not configured answer `400 KEY_UNKNOWN` (verify used to record a failed check instead; a drill still records the failure).
@@ -116,7 +126,9 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 src/
   application.js           composition root, scheduler, lifecycle
   config.js, db.js, types.js
-  domain/backup-service.js online backup, integrity, checksums, retention, verify, restore, scheduling
+  domain/backup-service.js online backup, integrity, checksums, retention, verify, restore, import, scheduling
+  domain/backup-manifest.js     the checked `<file>.json` beside every backup file
+  domain/media-storage-probe.js finds the receiving atc-media's storage inside a tree
   store/backup-store.js    SQLite statements for backup records
   domain/wal-shipper.js    WAL checkpoint and segment copies for a standby
   crypto/                  Cipher (AES-256-GCM files), KeyRing (key ids, active key)
@@ -139,7 +151,7 @@ With `WEBHOOK_OUT_URL` set the service publishes `backup.completed`, `ops.backup
 
 ## Audit events
 
-With `AUDIT_URL` and `AUDIT_API_KEY` set, `atc-backup.backup.create` (meta: source, status), `atc-backup.backup.download` (meta: source), `atc-backup.backup.verify` (meta: checksumOk, integrity), `atc-backup.backup.restore` (meta: live, target, safetyBackupId, and `from: media` / `force: true` when set), `atc-backup.backup.delete` (meta: source), `atc-backup.backup.copy` (meta: source, status), `atc-backup.copies.reconcile` (meta: requeued, orphans) and `atc-backup.keys.rekey` (target: the active key id; meta: reencrypted, skipped, failed, interrupted) are forwarded with `success`, or `denied` on 403. Scheduled runs, retention, copy retries by the worker and WAL shipping are not audited. Details: [examples/audit-events.md](examples/audit-events.md).
+With `AUDIT_URL` and `AUDIT_API_KEY` set, `atc-backup.backup.create` (meta: source, status), `atc-backup.backup.download` (meta: source), `atc-backup.backup.verify` (meta: checksumOk, integrity), `atc-backup.backup.restore` (meta: live, target, safetyBackupId, and `from: media` / `force: true` when set), `atc-backup.backup.delete` (meta: source), `atc-backup.backup.copy` (meta: source, status), `atc-backup.copies.reconcile` (meta: requeued, adopted, orphans, and orphansDeleted when some were), `atc-backup.backups.import` (meta: files, imported, skipped, interrupted) and `atc-backup.keys.rekey` (target: the active key id; meta: reencrypted, skipped, failed, interrupted) are forwarded with `success`, or `denied` on 403. Scheduled runs, retention, copy retries by the worker and WAL shipping are not audited. Details: [examples/audit-events.md](examples/audit-events.md).
 
 ## Scaling model
 
@@ -147,15 +159,15 @@ With `AUDIT_URL` and `AUDIT_API_KEY` set, `atc-backup.backup.create` (meta: sour
 
 ## Observability
 
-Request logs with request id and trace context; `/metrics` (last success time, last outcome, stored count and bytes per source); `/v1/stats` (failing, stale); `/ready`.
+Request logs with request id and trace context; `/metrics` (last success time, last outcome, stored count and bytes per source, `backup_media_copy_refused`); `/v1/stats` (failing, stale); `/ready`.
 
 Event publishing is observable as `events_publish_enabled`, `events_publish_total{result="published|sent|dropped|failed"}` and `events_publish_pending`.
 
-Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}` and `audit_forward_pending`. A rising `dropped`, or a `pending` that does not drain, means audit events are being lost or delayed; alert on it.
+Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}`, `audit_forward_pending` and `audit_forward_refused_status`. A rising `dropped` means audit events are being lost; a `pending` that does not drain or a non-zero `refused_status` (the HTTP status with which atc-audit refuses this service) means they are held back. Alert on all three.
 
 ## Backup / restore
 
-Of this service: `DB_PATH` holds only records; the data is the files in `BACKUP_DIR` (and their atc-media copies). Of the sources: [examples/restore.md](examples/restore.md).
+Of this service: `DB_PATH` holds only records; the data is the files in `BACKUP_DIR` with their manifests (and their atc-media copies). Copy `BACKUP_DIR` to another host: with it alone, `POST /v1/import` rebuilds the records. Of the sources: [examples/restore.md](examples/restore.md).
 
 ## Verification
 

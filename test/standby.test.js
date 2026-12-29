@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Cipher } from '../src/crypto/cipher.js';
 import { StandbyPull } from '../src/standby.js';
+import { ADMIN_KEY, bearer, buildApp, manualClock, workspace } from './helpers.js';
 
 const KEY = 'ab'.repeat(32);
 
@@ -37,7 +38,7 @@ test('standby: pulls the newest verified snapshot, swaps it in, skips when curre
     const puller = new StandbyPull({ url: 'http://primary.test/', apiKey: 'k'.repeat(40), fetchImpl });
 
     assert.deepEqual(await puller.pull('atc-auth', target), { status: 'updated', backupId: backup.id, sha256 });
-    assert.match(seen[0], /^http:\/\/primary\.test\/v1\/backups\?source=atc-auth&status=ok&limit=1 Bearer k{40}$/);
+    assert.match(seen[0], /^http:\/\/primary\.test\/v1\/backups\?source=atc-auth&status=ok&safety=false&limit=1 Bearer k{40}$/);
     const copy = new DatabaseSync(target, { readOnly: true });
     assert.equal(/** @type {any} */ (copy.prepare('SELECT v FROM t').get()).v, 'from-primary');
     copy.close();
@@ -80,4 +81,26 @@ test('standby: decrypts an encrypted snapshot with the BACKUP_KEYS key its keyId
     const r = await new StandbyPull({ url: 'http://p', apiKey: 'k'.repeat(40), keys: { k1: 'cd'.repeat(32), k2: KEY }, fetchImpl: primary(enc, rotated).fetchImpl }).pull('atc-auth', target);
     assert.equal(r.status, 'updated');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('standby: after a live restore on the primary it pulls the newest regular backup, not the safety copy of the replaced state', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const clock = manualClock();
+  const { app, service } = await buildApp(w.dir, { ALLOW_LIVE_RESTORE: 'true' }, {}, { now: clock.now });
+  t.after(() => app.close());
+  const good = await service.run('app', { trigger: 'manual', by: 'x' });
+  clock.advance(60_000);
+  w.live.app.exec("INSERT INTO items (name) VALUES ('the mistake that was rolled back')");
+  w.live.app.close();
+  const { safetyBackupId } = await service.restore(good.id, { live: true, confirm: 'app', by: 'x' });
+  const fetchImpl = /** @type {typeof fetch} */ (async (url, init) => {
+    const res = await app.inject({ url: String(url).replace('http://primary.test', ''), headers: /** @type {any} */ (init?.headers) });
+    return new Response(/** @type {any} */ (res.rawPayload), { status: res.statusCode });
+  });
+  const target = join(w.dir, 'standby.db');
+  const r = await new StandbyPull({ url: 'http://primary.test', apiKey: ADMIN_KEY, fetchImpl }).pull('app', target);
+  assert.deepEqual([r.backupId, r.backupId === safetyBackupId], [good.id, false]);
+  const ids = async (/** @type {string} */ q) => JSON.parse((await app.inject({ url: `/v1/backups?source=app&${q}`, headers: bearer(ADMIN_KEY) })).body).items.map((/** @type {any} */ b) => b.id);
+  assert.deepEqual([await ids('safety=true'), await ids('safety=false'), (await ids('status=ok')).length], [[safetyBackupId], [good.id], 2]);
 });

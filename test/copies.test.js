@@ -39,7 +39,7 @@ test('restore from media: the copy is downloaded, checked against the record and
   assert.throws(() => off.service.restore(d.id, { target: 'off.db', from: 'media', by: 'x' }), code('COPY_NOT_FOUND'), 'media off');
 });
 
-test('reconcile: copies missing in atc-media are queued again, orphans are reported, nothing is deleted', async (t) => {
+test('reconcile: missing copies are queued again, a copy no record names any more is adopted, orphans are reported, nothing is deleted', async (t) => {
   const w = workspace();
   t.after(w.cleanup);
   const media = fakeMedia();
@@ -51,16 +51,17 @@ test('reconcile: copies missing in atc-media are queued again, orphans are repor
   store.copyFailed(c.id, 'down', 'failed', null);
   media.files.set('stray', { id: 'stray', name: 'something-else.bin', size: 3, buf: Buffer.from('abc') });
   const r = await service.reconcile();
-  assert.deepEqual([r.checked, r.stored, r.requeued, r.orphans], [3, 1, 2, 2]);
-  assert.deepEqual(r.requeuedIds.sort(), [b.id, c.id].sort());
-  assert.deepEqual(r.orphanFiles.map((x) => x.id).sort(), [String(c.media_id), 'stray'].sort(), 'the stray file and the copy no record names any more');
+  assert.deepEqual([r.checked, r.stored, r.adopted, r.requeued, r.orphans], [3, 2, 1, 1, 1]);
+  assert.deepEqual(r.requeuedIds, [b.id]);
+  assert.equal(store.get(c.id)?.media_id, c.media_id, 'same name, size and checksum: the record points at its copy again instead of uploading it twice');
+  assert.deepEqual(r.orphanFiles, [{ id: 'stray', name: 'something-else.bin', size: 3 }]);
   assert.equal(media.files.has('stray'), true, 'orphans are never deleted');
   assert.deepEqual([store.get(b.id)?.copy_status, store.get(b.id)?.media_id, store.get(b.id)?.copy_attempts], ['pending', null, 0]);
   assert.equal(store.get(a.id)?.copy_status, 'stored');
   await service.retryCopies();
   assert.deepEqual([store.get(b.id)?.copy_status, store.get(c.id)?.copy_status], ['stored', 'stored'], 'the worker copies the queued ones');
   const again = await service.reconcile();
-  assert.deepEqual([again.requeued, again.orphans], [0, 2]);
+  assert.deepEqual([again.requeued, again.orphans], [0, 1]);
   await assert.rejects(testService(w.dir).service.reconcile(), code('INVALID_STATE'), 'media off');
   const broken = testService(w.dir, {}, { media: { ...media, list: async function* () { throw new Error('atc-media responded 503'); } } });
   await assert.rejects(broken.service.reconcile(), code('MEDIA_ERROR'));
@@ -86,6 +87,7 @@ test('API: copy state on a backup, POST copy and POST reconcile are admin only, 
   const rec = await app.inject({ method: 'POST', url: '/v1/reconcile', headers: a });
   assert.equal(rec.statusCode, 200, rec.body);
   assert.deepEqual(JSON.parse(rec.body).requeuedIds, [b.id]);
+  for (const payload of [{ deleteOrphans: [] }, { deleteOrphans: ['../x'] }, { deleteOrphans: true }, { all: true }]) assert.equal((await app.inject({ method: 'POST', url: '/v1/reconcile', headers: a, payload })).statusCode, 400, JSON.stringify(payload));
   const copied = await app.inject({ method: 'POST', url: `/v1/backups/${b.id}/copy`, headers: a });
   assert.equal(copied.statusCode, 200, copied.body);
   assert.equal(JSON.parse(copied.body).backup.copy.status, 'stored');
@@ -112,7 +114,7 @@ test('MediaClient: downloads through MEDIA_URL with the signed path, caps the si
     if (url === 'https://media.test/v1/files?limit=100&cursor=c2') return Response.json({ items: [{ id: 'b', name: 'b', size: 2, sha256: 'y' }], nextCursor: null });
     return new Response('nope', { status: 500 });
   };
-  const m = new MediaClient({ url: 'https://media.test', apiKey: 'k', timeoutMs: 5_000 }, fetchImpl);
+  const m = new MediaClient({ url: 'https://media.test', apiKey: 'k', timeoutMs: 5_000, exclude: [] }, fetchImpl);
   const w = workspace();
   try {
     const dest = join(w.dir, 'dl');

@@ -20,7 +20,7 @@ test('backup: online copy of a live WAL database, self-contained, checksummed, i
   assert.deepEqual([row.source, row.trigger, row.created_by, row.verify_ok], ['app', 'manual', 'console', 1]);
   const path = service.pathOf(row);
   assert.match(String(row.file), /^app-\d{8}T\d{6}Z-[0-9a-f]{8}\.db$/);
-  assert.deepEqual(readdirSync(join(w.dir, 'backups', 'app')), [row.file], 'no partial files or sidecars');
+  assert.deepEqual(readdirSync(join(w.dir, 'backups', 'app')), [row.file, `${row.file}.json`], 'the file and its manifest; no partial files or SQLite sidecars');
   assert.equal(await BackupService.sha256(path), row.sha256);
   assert.equal(count(path), 3, 'rows still in the WAL are part of the backup');
   assert.equal(await SqliteCheck.integrity(path, { readOnly: true }), 'ok');
@@ -49,7 +49,7 @@ test('retention: newest RETENTION_COUNT kept, older than RETENTION_DAYS dropped,
   const ids = [];
   for (let i = 0; i < 3; i++) { ids.push((await service.run('app', { trigger: 'manual', by: 'x' })).id); clock.advance(60_000); }
   assert.deepEqual(store.okOf('app').map((r) => r.id), [ids[2], ids[1]]);
-  assert.equal(readdirSync(join(w.dir, 'backups', 'app')).length, 2);
+  assert.equal(readdirSync(join(w.dir, 'backups', 'app')).length, 4, 'two files, two manifests');
   clock.advance(10 * 86_400_000);
   const last = await service.run('app', { trigger: 'manual', by: 'x' });
   assert.deepEqual(store.okOf('app').map((r) => r.id), [last.id], 'older than 3 days are gone');
@@ -118,14 +118,14 @@ test('scheduler: due sources are backed up once per interval; recover() fails in
   await service.tick();
   const st = () => store.list({ sources: null, limit: 50 }).map((r) => `${r.source}:${r.status}`).sort();
   assert.deepEqual(st(), ['app:ok', 'gone:failed', 'logs:ok']);
-  clock.advance(30 * 60_000);
+  clock.advance(4 * 60_000);
   await service.tick();
   assert.equal(st().length, 3, 'nothing due yet');
-  clock.advance(31 * 60_000);
+  clock.advance(57 * 60_000);
   await service.tick();
   assert.equal(st().length, 6);
   const sources = await service.sources();
-  assert.deepEqual(sources.map((s) => [s.id, s.exists, s.okCount, s.nextDueAt]), [['app', true, 2, clock.now() + 3_600_000], ['logs', true, 2, clock.now() + 3_600_000], ['gone', false, 0, clock.now() + 3_600_000]]);
+  assert.deepEqual(sources.map((s) => [s.id, s.exists, s.okCount, s.nextDueAt]), [['app', true, 2, clock.now() + 3_600_000], ['logs', true, 2, clock.now() + 3_600_000], ['gone', false, 0, clock.now() + 2 * BackupService.RETRY_BASE_MS]]);
 
   store.insert('bk_stuck', 'app', 'manual', 'x', clock.now());
   writeFileSync(join(w.dir, 'backups', 'app', '.app-x.db.partial'), 'x');

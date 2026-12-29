@@ -7,7 +7,8 @@ import { Cipher } from './crypto/cipher.js';
 import { SqliteCheck } from './domain/sqlite-check.js';
 
 /**
- * Warm standby: pulls a source's newest successful snapshot from the primary atc-backup over HTTP(S),
+ * Warm standby: pulls a source's newest successful scheduled or manual snapshot (never a `pre-restore` safety
+ * copy, which holds the state a live restore replaced) from the primary atc-backup over HTTP(S),
  * checks its SHA-256 and SQLite integrity, and swaps it into place on this host. Run it on the
  * standby on a schedule (RPO = the primary's backup interval) and once more at promotion. The
  * service that owns `target` must be stopped while it runs; nothing here can tell a live file.
@@ -39,7 +40,7 @@ export class StandbyPull {
    */
   async pull(source, target) {
     const headers = { authorization: `Bearer ${this.apiKey}` };
-    const list = await this.fetch(`${this.url}/v1/backups?source=${encodeURIComponent(source)}&status=ok&limit=1`, { headers, signal: AbortSignal.timeout(15_000) });
+    const list = await this.fetch(`${this.url}/v1/backups?source=${encodeURIComponent(source)}&status=ok&safety=false&limit=1`, { headers, signal: AbortSignal.timeout(15_000) });
     if (!list.ok) throw new Error(`listing backups failed: HTTP ${list.status}`);
     const latest = /** @type {{ items: any[] }} */ (await list.json()).items[0];
     if (!latest) throw new Error(`no successful backup of ${source} on the primary yet`);

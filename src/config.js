@@ -34,7 +34,7 @@ export class Config {
     this.sources = Object.freeze(v.sources.map((s) => Object.freeze({ ...s })));
     this.apiKeys = v.apiKeys;
     this.rateLimitMax = v.rateLimitMax;
-    this.media = v.media;
+    this.media = v.media ? Object.freeze({ ...v.media, exclude: Object.freeze([...v.media.exclude]) }) : null;
     this.webhookOut = v.webhookOut;
     this.schedule = Object.freeze({ ...v.schedule });
     this.allowLiveRestore = v.allowLiveRestore;
@@ -110,7 +110,7 @@ export class Config {
       sources,
       apiKeys: Config.#parseApiKeys(r.required('BACKUP_API_KEYS'), sources),
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 600, { min: 1 }),
-      media: Config.#parseMedia(r),
+      media: Config.#parseMedia(r, sources),
       webhookOut: EventPublisher.parseEnv(r, ConfigError),
       schedule: {
         intervalMin: r.integer('BACKUP_INTERVAL_MIN', 360, { min: 0, max: 525_600 }),
@@ -118,6 +118,7 @@ export class Config {
         retentionDays: r.integer('RETENTION_DAYS', 30, { min: 0, max: 36_500 }),
         tickMs: r.integer('TICK_MS', 60_000, { min: 1_000 }),
         pagesPerStep: r.integer('PAGES_PER_STEP', 100_000, { min: 1 }),
+        timeoutMs: r.duration('BACKUP_TIMEOUT_MS', 3_600_000, { min: 1_000, max: 86_400_000 }),
       },
       allowLiveRestore: r.boolean('ALLOW_LIVE_RESTORE', false),
       encryptionKeys: keys.keys,
@@ -218,13 +219,19 @@ export class Config {
     return out;
   }
 
-  /** @param {EnvReader} r */
-  static #parseMedia(r) {
+  /**
+   * Copies to atc-media. `MEDIA_COPY_EXCLUDE=id,...` names the sources whose backups stay local; an id
+   * that is not configured is refused even with media off, so a renamed source cannot lose its exclusion.
+   * @param {EnvReader} r @param {Source[]} sources
+   */
+  static #parseMedia(r, sources) {
+    const exclude = [...new Set(r.optional('MEDIA_COPY_EXCLUDE').split(',').map((x) => x.trim()).filter(Boolean))];
+    for (const id of exclude) if (!sources.some((s) => s.id === id)) throw new ConfigError(`MEDIA_COPY_EXCLUDE "${id}" is not a BACKUP_SOURCES or BACKUP_TREES id`);
     const url = r.url('MEDIA_URL'); // https only, http with ALLOW_INSECURE_URLS=true (a local install)
     const apiKey = r.optional('MEDIA_API_KEY');
     if (!url && !apiKey) return null;
     if (!url || !apiKey) throw new ConfigError('MEDIA_URL and MEDIA_API_KEY must be set together');
-    return { url, apiKey, timeoutMs: r.integer('MEDIA_TIMEOUT_MS', 120_000, { min: 1_000 }) };
+    return { url, apiKey, timeoutMs: r.integer('MEDIA_TIMEOUT_MS', 120_000, { min: 1_000 }), exclude };
   }
 
   /**

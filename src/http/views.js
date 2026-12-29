@@ -26,6 +26,6 @@ export class Views {
 
   /** @param {Awaited<ReturnType<import('../domain/backup-service.js').BackupService['sources']>>[number]} s */
   static source(s) {
-    return { id: s.id, kind: s.kind, file: s.file, exists: s.exists, size: s.size, running: s.running, lastBackup: s.last ? Views.backup(s.last) : null, lastOkAt: Views.iso(s.lastOkAt), backups: s.okCount, bytes: s.bytes, lastDrill: s.lastDrill ? { at: Views.iso(s.lastDrill.at), ok: s.lastDrill.ok } : null, nextDueAt: Views.iso(s.nextDueAt) };
+    return { id: s.id, kind: s.kind, file: s.file, exists: s.exists, size: s.size, running: s.running, lastBackup: s.last ? Views.backup(s.last) : null, lastOkAt: Views.iso(s.lastOkAt), backups: s.okCount, bytes: s.bytes, lastDrill: s.lastDrill ? { at: Views.iso(s.lastDrill.at), ok: s.lastDrill.ok } : null, nextDueAt: Views.iso(s.nextDueAt), mediaCopy: s.mediaCopy };
   }
 }

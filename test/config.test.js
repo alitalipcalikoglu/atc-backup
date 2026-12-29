@@ -10,6 +10,8 @@ test('Config: defaults, sources, roles and source scopes', () => {
   assert.deepEqual(c.sources.map((s) => [s.id, s.path]), [['app', '/w/app.db'], ['logs', '/w/logs.db'], ['gone', '/w/missing.db']]);
   assert.deepEqual(c.apiKeys.map((k) => [k.id, k.role, k.sources]), [['console', 'admin', null], ['dash', 'read', null], ['ops', 'admin', ['app']]]);
   assert.deepEqual([c.schedule.intervalMin, c.schedule.retentionCount, c.schedule.retentionDays, c.allowLiveRestore, c.media], [360, 14, 30, false, null]);
+  assert.equal(c.schedule.timeoutMs, 3_600_000);
+  assert.deepEqual(Config.fromEnv(testEnv('/w', { MEDIA_URL: 'http://media', MEDIA_API_KEY: 'k', MEDIA_COPY_EXCLUDE: 'logs, app,logs' })).media?.exclude, ['logs', 'app']);
   const rel = Config.fromEnv(testEnv('/w', { BACKUP_SOURCES: 'atc-auth=../atc-auth/data/auth.db', BACKUP_API_KEYS: `a:${'a'.repeat(40)}:admin` }));
   assert.equal(rel.sources[0].path, resolve('../atc-auth/data/auth.db'));
   assert.equal(Config.fromEnv(testEnv('/w', { BACKUP_SOURCES: '', BACKUP_API_KEYS: `a:${'a'.repeat(40)}:read` })).sources.length, 0);
@@ -31,6 +33,8 @@ test('Config: rejects bad input', () => {
   bad({ DB_PATH: '/w/app.db' }, /own database/);
   bad({ MEDIA_URL: 'http://media' }, /must be set together/);
   bad({ TLS_KEY_PATH: '/k.pem' }, /must be set together/);
+  bad({ MEDIA_COPY_EXCLUDE: 'nope' }, /MEDIA_COPY_EXCLUDE "nope" is not a BACKUP_SOURCES or BACKUP_TREES id/);
+  bad({ BACKUP_TIMEOUT_MS: '10' }, /BACKUP_TIMEOUT_MS/);
 });
 
 test('Config: WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY come together', () => {

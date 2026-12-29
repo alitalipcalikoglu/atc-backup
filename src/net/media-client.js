@@ -14,7 +14,8 @@ export class MediaNotFound extends Error {
 }
 
 /**
- * Off-host copies: each successful backup is streamed into atc-media as a private file. atc-media
+ * Second copies: each successful backup is streamed into atc-media as a private file (off this host only when
+ * that atc-media runs, or stores its files, on another one). atc-media
  * must list the stored types in its ALLOWED_TYPES: `application/vnd.sqlite3` (databases), `application/gzip` (trees) and
  * `application/vnd.atc-backup` (encrypted backups). Every request goes to `MEDIA_URL` only: a download takes
  * the path and signature of the signed delivery URL atc-media returns and asks `MEDIA_URL` for it, so the

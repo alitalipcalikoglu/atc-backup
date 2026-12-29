@@ -43,6 +43,6 @@ test('API: copy, reconcile and rekey are audit events with counts only', async (
   await app.inject({ method: 'POST', url: '/v1/rekey', headers: a });
   const [copy, reconcile, rekey] = audit.buffer.slice(-3);
   assert.deepEqual([copy.action, copy.target, copy.meta], ['atc-backup.backup.copy', { type: 'backup', id }, { source: 'app', status: 'stored' }]);
-  assert.deepEqual([reconcile.action, reconcile.target, reconcile.meta], ['atc-backup.copies.reconcile', { type: 'copies', id: 'atc-media' }, { requeued: 0, orphans: 1 }]);
+  assert.deepEqual([reconcile.action, reconcile.target, reconcile.meta], ['atc-backup.copies.reconcile', { type: 'copies', id: 'atc-media' }, { requeued: 0, adopted: 0, orphans: 1 }]);
   assert.deepEqual([rekey.action, rekey.target, rekey.meta], ['atc-backup.keys.rekey', { type: 'key', id: 'default' }, { reencrypted: 0, skipped: 1, failed: 0, interrupted: false }]);
 });

@@ -46,7 +46,7 @@ test('trees: a directory is packed into a checksummed tar.gz, verified, restored
   const row = await service.run('blobs', { trigger: 'manual', by: 'console' });
   assert.equal(row.status, 'ok', row.error ?? '');
   assert.deepEqual([row.format, row.encrypted, row.pages, /^blobs-\d{8}T\d{6}Z-[0-9a-f]{8}\.tar\.gz$/.test(String(row.file))], ['tar.gz', 0, null, true]);
-  assert.deepEqual(readdirSync(join(w.dir, 'backups', 'blobs')), [row.file]);
+  assert.deepEqual(readdirSync(join(w.dir, 'backups', 'blobs')), [row.file, `${row.file}.json`]);
   assert.deepEqual(await service.verify(row.id).then((v) => [v.checksumOk, v.integrity]), [true, 'ok']);
   const r = await service.restore(row.id, { target: 'blobs-copy', by: 'console' });
   assert.equal(readFileSync(join(w.dir, 'restores', 'blobs-copy', 'blobs', 'ab', 'two.bin'), 'utf8'), 'second object');

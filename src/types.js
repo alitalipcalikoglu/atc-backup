@@ -35,6 +35,7 @@
  * @property {number} retentionDays   Successful backups older than this are deleted; 0 = no age limit.
  * @property {number} tickMs          How often the scheduler looks for due sources.
  * @property {number} pagesPerStep    SQLite pages copied per backup step (other work runs between steps).
+ * @property {number} timeoutMs       Deadline of one backup (`BACKUP_TIMEOUT_MS`): copy, check, encryption and checksum together.
  */
 
 /**
@@ -42,6 +43,7 @@
  * @property {string} url
  * @property {string} apiKey
  * @property {number} timeoutMs
+ * @property {readonly string[]} exclude  Source ids whose backups are never copied to atc-media (`MEDIA_COPY_EXCLUDE`).
  */
 
 /**
@@ -103,6 +105,30 @@
  * @property {number} copy_attempts      Upload attempts made for the current copy.
  * @property {number|null} copy_next_at  When the retry worker tries a pending copy again.
  * @property {string|null} key_id        Encryption key id of an encrypted file.
+ */
+
+/**
+ * Whether backups of a source are copied to atc-media: `off` (no MEDIA_URL), `on`, `excluded`
+ * (MEDIA_COPY_EXCLUDE) or `self-containing` (the tree was found to hold the storage of the atc-media
+ * instance behind MEDIA_URL, so its copies are refused).
+ * @typedef {'off'|'on'|'excluded'|'self-containing'} MediaCopyState
+ */
+
+/**
+ * A record rebuilt from the manifest beside a backup file.
+ * @typedef {object} ImportRow
+ * @property {string} id
+ * @property {string} source
+ * @property {BackupTrigger} trigger
+ * @property {string} created_by
+ * @property {number} started_at
+ * @property {number} finished_at
+ * @property {string} file
+ * @property {number} size
+ * @property {string} sha256
+ * @property {number|null} pages
+ * @property {'sqlite'|'tar.gz'} format
+ * @property {string|null} key_id
  */
 
 /** @typedef {import('fastify').FastifyBaseLogger} Logger */

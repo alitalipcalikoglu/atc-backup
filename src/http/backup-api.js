@@ -2,7 +2,7 @@ import { constants, createReadStream, mkdirSync, readFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
-import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { AuditClient, AuditMetrics } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
 import { Cursor } from '@atc-web/atc-service-core/pagination';
@@ -11,7 +11,6 @@ import { ApiKeyAuth } from './api-key-auth.js';
 import { ByteRange } from './byte-range.js';
 import { Schemas } from './schemas.js';
 import { Views } from './views.js';
-import { AuditMetrics } from '../audit-metrics.js';
 
 /** @typedef {import('../config.js').Config} Config */
 /** @typedef {import('fastify').FastifyInstance} FastifyInstance */
@@ -83,7 +82,7 @@ export class BackupApi {
       extra: () => ({ sources: config.sources.length, schedule: config.schedule.intervalMin ? `every ${config.schedule.intervalMin} min` : 'manual', media: config.media ? 'enabled' : 'disabled', liveRestore: config.allowLiveRestore ? 'enabled' : 'disabled' }),
     });
     registerOpenApi(app, new URL('../../openapi.yaml', import.meta.url));
-    registerInfo(app, { service: 'atc-backup', version: this.version, capabilities: ['online-backup', 'integrity-check', 'sha256', 'retention', 'restore-to-file', 'live-restore', 'live-restore-guard', 'media-upload', 'media-restore', 'copy-retry', 'reconcile', 'key-rotation', 'range-download', 'wal-shipping', 'source-scoped-keys'], schemaVersion: this.db.schemaVersion });
+    registerInfo(app, { service: 'atc-backup', version: this.version, capabilities: ['online-backup', 'integrity-check', 'sha256', 'retention', 'restore-to-file', 'live-restore', 'live-restore-guard', 'media-upload', 'media-restore', 'copy-retry', 'copy-exclude', 'reconcile', 'orphan-delete', 'import', 'key-rotation', 'range-download', 'wal-shipping', 'source-scoped-keys'], schemaVersion: this.db.schemaVersion });
     await app.register((api) => this.#registerV1(api), { prefix: '/v1' });
     await app.register((ops) => this.#registerMetrics(ops));
     return app;
@@ -112,7 +111,7 @@ export class BackupApi {
       return row;
     };
     const target = (/** @type {FastifyRequest} */ r) => ({ type: 'backup', id: /** @type {any} */ (r.params).id });
-    /** Reconcile and rekey touch every source: a source-scoped key may not run them. */
+    /** Reconcile, import and rekey touch every source: a source-scoped key may not run them. */
     const unscoped = (/** @type {FastifyRequest} */ r) => { if (r.apiKey.sources) throw new BackupError('FORBIDDEN', 'this action covers every source; use a key without a source scope'); };
 
     api.get('/sources', read, async (request) => ({ items: (await s.sources()).filter((x) => visible(request, x.id)).map(Views.source), nextCursor: null }));
@@ -142,11 +141,11 @@ export class BackupApi {
     });
 
     api.get('/backups', { ...read, schema: { querystring: Schemas.listQuery } }, async (request) => {
-      const q = /** @type {{ source?: string, status?: string, limit?: string, cursor?: string }} */ (request.query);
+      const q = /** @type {{ source?: string, status?: string, safety?: string, limit?: string, cursor?: string }} */ (request.query);
       if (q.source) ApiKeyAuth.assertSource(request.apiKey, q.source);
       const limit = q.limit ? Number(q.limit) : 50;
       const before = q.cursor ? Cursor.decode(q.cursor, BackupApi.isBackupCursor) : undefined;
-      const rows = s.store.list({ sources: request.apiKey.sources, source: q.source, status: q.status, before: before ? { at: before.at, id: before.id } : undefined, limit: limit + 1 });
+      const rows = s.store.list({ sources: request.apiKey.sources, source: q.source, status: q.status, safety: q.safety === undefined ? undefined : q.safety === 'true', before: before ? { at: before.at, id: before.id } : undefined, limit: limit + 1 });
       const page = rows.slice(0, limit);
       const last = page.at(-1);
       return { items: page.map(Views.backup), nextCursor: rows.length > limit && last ? Cursor.encode({ at: last.started_at, id: last.id }) : null };
@@ -196,9 +195,14 @@ export class BackupApi {
       return { backup: Views.backup(row) };
     });
 
-    api.post('/reconcile', { config: { audit: AuditClient.route('atc-backup.copies.reconcile', () => ({ type: 'copies', id: 'atc-media' }), (_r, b) => ({ requeued: b?.requeued, orphans: b?.orphans })) }, ...admin }, async (request) => {
+    api.post('/reconcile', { config: { audit: AuditClient.route('atc-backup.copies.reconcile', () => ({ type: 'copies', id: 'atc-media' }), (_r, b) => ({ requeued: b?.requeued, adopted: b?.adopted, orphans: b?.orphans, ...(b?.orphansDeleted?.length ? { orphansDeleted: b.orphansDeleted } : {}) })) }, ...admin, schema: { body: Schemas.reconcile } }, async (request) => {
       unscoped(request);
-      return s.reconcile();
+      return s.reconcile(/** @type {{ deleteOrphans?: string[] }} */ (request.body ?? {}));
+    });
+
+    api.post('/import', { config: { audit: AuditClient.route('atc-backup.backups.import', () => ({ type: 'backups', id: 'backup-dir' }), (_r, b) => ({ files: b?.files, imported: b?.imported, skipped: b?.skipped, interrupted: b?.interrupted })) }, ...admin }, async (request) => {
+      unscoped(request);
+      return s.importFiles();
     });
 
     api.post('/rekey', { config: { audit: AuditClient.route('atc-backup.keys.rekey', (_r, b) => ({ type: 'key', id: b?.keyId ?? '' }), (_r, b) => ({ reencrypted: b?.reencrypted, skipped: b?.skipped, failed: Array.isArray(b?.failed) ? b.failed.length : undefined, interrupted: b?.interrupted })) }, ...admin }, async (request) => {
@@ -223,6 +227,7 @@ export class BackupApi {
         failing: items.filter((x) => x.last?.status === 'failed').map((x) => x.id), stale, running: items.filter((x) => x.running).map((x) => x.id),
         intervalMin: this.config.schedule.intervalMin, retentionCount: this.config.schedule.retentionCount, retentionDays: this.config.schedule.retentionDays,
         media: this.config.media !== null, liveRestore: this.config.allowLiveRestore, encrypted: this.config.encryptionKey !== null, drillIntervalHours: this.config.drillIntervalHours,
+        mediaCopyRefused: items.filter((x) => x.mediaCopy === 'self-containing').map((x) => x.id),
         drillFailing: items.filter((x) => x.lastDrill?.ok === false).map((x) => x.id),
       };
     });
@@ -246,6 +251,9 @@ export class BackupApi {
         '# HELP backup_last_drill_ok Whether the newest restore drill of a source succeeded (1) or failed (0).',
         '# TYPE backup_last_drill_ok gauge',
         ...items.filter((x) => x.lastDrill).map((x) => `backup_last_drill_ok{source="${label(x.id)}"} ${x.lastDrill?.ok ? 1 : 0}`),
+        '# HELP backup_media_copy_refused 1 when copies of a tree to atc-media are refused because the tree holds that instance\'s own storage (MEDIA_COPY_EXCLUDE).',
+        '# TYPE backup_media_copy_refused gauge',
+        ...items.map((x) => `backup_media_copy_refused{source="${label(x.id)}"} ${x.mediaCopy === 'self-containing' ? 1 : 0}`),
         '# HELP backup_stored Successful backups kept per source.',
         '# TYPE backup_stored gauge',
         ...items.map((x) => `backup_stored{source="${label(x.id)}"} ${x.okCount}`),
