@@ -42,5 +42,9 @@ export class Database extends CoreDatabase {
     UPDATE backups SET key_id = 'default' WHERE encrypted = 1;
     CREATE INDEX backups_copy_due ON backups (copy_status, copy_next_at) WHERE copy_status = 'pending';
     `,
+    `
+    -- v1.45: 0 for a record that came from a manifest nobody vouches for (POST /v1/import without a valid signature).
+    ALTER TABLE backups ADD COLUMN authenticated INTEGER NOT NULL DEFAULT 1;
+    `,
   ];
 }

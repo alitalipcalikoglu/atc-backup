@@ -70,7 +70,7 @@ test('scheduler: a failed backup is tried again after minutes, not after a whole
   assert.equal(service.nextDueAt('gone'), clock.now() + 15 * min, 'never longer than the interval');
   assert.equal(service.nextDueAt('app'), clock.now() + 15 * min, 'a success keeps the plain interval');
   // A success ends the row of failures.
-  store.importRow({ id: `bk_${'a'.repeat(24)}`, source: 'gone', trigger: 'manual', created_by: 'x', started_at: clock.now() + 1, finished_at: clock.now() + 1, file: 'f', size: 1, sha256: 'x', pages: 1, format: 'sqlite', key_id: null });
+  store.importRow({ id: `bk_${'a'.repeat(24)}`, source: 'gone', trigger: 'manual', created_by: 'x', started_at: clock.now() + 1, finished_at: clock.now() + 1, file: 'f', size: 1, sha256: 'x', pages: 1, format: 'sqlite', key_id: null, unauthenticated: null });
   clock.advance(min);
   store.insert('bk_later', 'gone', 'schedule', 'scheduler', clock.now());
   store.finishFailed('bk_later', 'x', clock.now());

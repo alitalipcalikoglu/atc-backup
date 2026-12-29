@@ -105,6 +105,7 @@
  * @property {number} copy_attempts      Upload attempts made for the current copy.
  * @property {number|null} copy_next_at  When the retry worker tries a pending copy again.
  * @property {string|null} key_id        Encryption key id of an encrypted file.
+ * @property {number} authenticated      0 when the record was imported from a manifest nobody vouches for.
  */
 
 /**
@@ -129,6 +130,7 @@
  * @property {number|null} pages
  * @property {'sqlite'|'tar.gz'} format
  * @property {string|null} key_id
+ * @property {string|null} unauthenticated  Why nobody vouches for the manifest; null when its signature holds.
  */
 
 /** @typedef {import('fastify').FastifyBaseLogger} Logger */

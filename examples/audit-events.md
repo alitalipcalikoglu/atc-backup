@@ -12,7 +12,7 @@ With `AUDIT_URL` and `AUDIT_API_KEY` set, every write and every download is forw
 | `atc-backup.backup.delete` | backup | `source` |
 | `atc-backup.backup.copy` | backup | `source`, `status` (the copy state after the attempt) |
 | `atc-backup.copies.reconcile` | `copies` / `atc-media` | `requeued`, `adopted`, `orphans` (counts); `orphansDeleted` (file ids) when some were |
-| `atc-backup.backups.import` | `backups` / `backup-dir` | `files`, `imported`, `skipped` (counts), `interrupted` |
+| `atc-backup.backups.import` | `backups` / `backup-dir` | `files`, `imported`, `unauthenticated`, `skipped` (counts), `interrupted` |
 | `atc-backup.keys.rekey` | `key` / the active key id | `reencrypted`, `skipped`, `failed` (count), `interrupted` |
 
 The actor is the API key id. Scheduled backups, retention deletes, copy retries by the worker and WAL shipping are not audited (no caller); they are visible in the backup list with `createdBy: "scheduler"`. Reads are not audited.

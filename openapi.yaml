@@ -187,6 +187,7 @@ paths:
         - { name: source, in: query, schema: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" } }
         - { name: status, in: query, schema: { type: string, enum: [running, ok, failed] } }
         - { name: safety, in: query, schema: { type: string, enum: ["true", "false"] }, description: "`true`: only the `pre-restore` safety copies; `false`: everything but them (what a standby pulls from)." }
+        - { name: authenticated, in: query, schema: { type: string, enum: ["true", "false"] }, description: "`false`: only backups imported without a valid signature; `true`: everything but them." }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
         - { name: cursor, in: query, schema: { type: string, minLength: 1, maxLength: 512 }, description: "Opaque `nextCursor` of the previous page." }
       responses:
@@ -448,9 +449,21 @@ paths:
         sources that no record names is registered again, under its old id, from the manifest beside it
         (`<file>.json`). Nothing on disk is trusted: the file must be a regular one, the manifest valid in every
         field and in agreement with the file name and folder, size and SHA-256 must match. Existing records are
-        never changed and no file is moved or deleted. Files are hashed one at a time in the backup queue, so the
+        never changed and no file is moved or deleted. With BACKUP_KEYS the manifest must be signed with a key of
+        the ring; one that is not signed, or whose key is not configured, is taken only with
+        `allowUnauthenticated`. A signature that does not hold is always refused. Without keys nothing can be
+        proven and every import is marked `authenticated: false`. Encrypted files are opened. Files are hashed one at a time in the backup queue, so the
         call can take minutes. Lists are cut at 100; the counts are complete.
       tags: [backups]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                allowUnauthenticated: { type: boolean, default: false, description: "Also take files without a usable signature; they stay marked." }
       responses:
         "200":
           description: Result.
@@ -458,15 +471,17 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [files, registered, imported, importedIds, skipped, skippedFiles, interrupted]
+                required: [files, registered, imported, importedIds, unauthenticated, skipped, skippedFiles, interrupted]
                 properties:
                   files: { type: integer, description: Backup files looked at. }
                   registered: { type: integer, description: Files a record names already. }
                   imported: { type: integer }
                   importedIds: { type: array, items: { $ref: "#/components/schemas/BackupId" } }
+                  unauthenticated: { type: integer, description: Imported ones without a valid signature. }
                   skipped: { type: integer }
                   skippedFiles: { type: array, items: { type: object, required: [source, file, reason], properties: { source: { type: string }, file: { type: string }, reason: { type: string } } } }
                   interrupted: { type: boolean, description: Shutdown stopped the run between two files. }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { description: "`FORBIDDEN`: role, or a source-scoped key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "409": { description: "`BUSY`: an import is running.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
@@ -480,8 +495,9 @@ paths:
         Every successful encrypted backup written with a key other than `BACKUP_ACTIVE_KEY` is decrypted with its
         own key and encrypted with the active one, one backup at a time between other work. Crash-safe: the new
         file gets a new name (`….k-<keyId>.enc`), is read back with the new key and compared with the plaintext
-        hash, renamed into place, the record is pointed at it, and only then the old file goes. With media on, a
-        new copy replaces the old one. Plain backups and those already on the active key count as `skipped`. A key
+        hash, renamed into place, the record is pointed at it, and only then the old file goes. The
+        atc-media copy is replaced, or deleted when the source is not copied any more; when the old copy stays,
+        the backup is listed in `failed` with its local file already re-encrypted. Plain backups and those already on the active key count as `skipped`. A key
         id no configured key matches refuses the whole run up front (`400 KEY_UNKNOWN`, nothing changed).
       tags: [backups]
       responses:
@@ -589,6 +605,7 @@ components:
         trigger: { type: string, enum: [schedule, manual, pre-restore] }
         format: { type: string, enum: [sqlite, tar.gz], description: "`tar.gz` for tree sources." }
         encrypted: { type: boolean, description: "The stored file is AES-256-GCM encrypted (`.enc`); `npm run decrypt` opens it." }
+        authenticated: { type: boolean, description: "False when the record was imported from a manifest without a valid signature: nobody vouches for the file." }
         file: { type: [string, "null"] }
         size: { type: [integer, "null"] }
         sha256: { type: [string, "null"] }

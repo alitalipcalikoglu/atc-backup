@@ -22,7 +22,8 @@ test('migration 2: copy state from the old media columns, key id default for enc
   old.close();
   const db = new Database(path);
   t.after(() => db.close());
-  assert.equal(db.schemaVersion, 2);
+  assert.equal(db.schemaVersion, 3);
+  assert.deepEqual(db.raw.prepare('SELECT DISTINCT authenticated FROM backups').all().map((r) => r.authenticated), [1], 'records this service made itself are vouched for');
   const rows = Object.fromEntries(db.raw.prepare('SELECT id, copy_status, copy_attempts, copy_next_at, key_id FROM backups').all().map((r) => [r.id, [r.copy_status, r.copy_attempts, r.copy_next_at, r.key_id]]));
   assert.deepEqual(rows, {
     bk_stored: ['stored', 1, null, 'default'],

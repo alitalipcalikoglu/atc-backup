@@ -141,11 +141,11 @@ export class BackupApi {
     });
 
     api.get('/backups', { ...read, schema: { querystring: Schemas.listQuery } }, async (request) => {
-      const q = /** @type {{ source?: string, status?: string, safety?: string, limit?: string, cursor?: string }} */ (request.query);
+      const q = /** @type {{ source?: string, status?: string, safety?: string, authenticated?: string, limit?: string, cursor?: string }} */ (request.query);
       if (q.source) ApiKeyAuth.assertSource(request.apiKey, q.source);
       const limit = q.limit ? Number(q.limit) : 50;
       const before = q.cursor ? Cursor.decode(q.cursor, BackupApi.isBackupCursor) : undefined;
-      const rows = s.store.list({ sources: request.apiKey.sources, source: q.source, status: q.status, safety: q.safety === undefined ? undefined : q.safety === 'true', before: before ? { at: before.at, id: before.id } : undefined, limit: limit + 1 });
+      const rows = s.store.list({ sources: request.apiKey.sources, source: q.source, status: q.status, safety: q.safety === undefined ? undefined : q.safety === 'true', authenticated: q.authenticated === undefined ? undefined : q.authenticated === 'true', before: before ? { at: before.at, id: before.id } : undefined, limit: limit + 1 });
       const page = rows.slice(0, limit);
       const last = page.at(-1);
       return { items: page.map(Views.backup), nextCursor: rows.length > limit && last ? Cursor.encode({ at: last.started_at, id: last.id }) : null };
@@ -200,9 +200,9 @@ export class BackupApi {
       return s.reconcile(/** @type {{ deleteOrphans?: string[] }} */ (request.body ?? {}));
     });
 
-    api.post('/import', { config: { audit: AuditClient.route('atc-backup.backups.import', () => ({ type: 'backups', id: 'backup-dir' }), (_r, b) => ({ files: b?.files, imported: b?.imported, skipped: b?.skipped, interrupted: b?.interrupted })) }, ...admin }, async (request) => {
+    api.post('/import', { config: { audit: AuditClient.route('atc-backup.backups.import', () => ({ type: 'backups', id: 'backup-dir' }), (_r, b) => ({ files: b?.files, imported: b?.imported, unauthenticated: b?.unauthenticated, skipped: b?.skipped, interrupted: b?.interrupted })) }, ...admin, schema: { body: Schemas.importBody } }, async (request) => {
       unscoped(request);
-      return s.importFiles();
+      return s.importFiles(/** @type {{ allowUnauthenticated?: boolean }} */ (request.body ?? {}));
     });
 
     api.post('/rekey', { config: { audit: AuditClient.route('atc-backup.keys.rekey', (_r, b) => ({ type: 'key', id: b?.keyId ?? '' }), (_r, b) => ({ reencrypted: b?.reencrypted, skipped: b?.skipped, failed: Array.isArray(b?.failed) ? b.failed.length : undefined, interrupted: b?.interrupted })) }, ...admin }, async (request) => {

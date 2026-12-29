@@ -20,7 +20,7 @@ Own records in SQLite at `DB_PATH` (`./data/backup.db`; Docker `/data/backup.db`
 `backups`. Backup files in `BACKUP_DIR/<source>/` (0700 folders, 0600 files), each with its manifest
 `<file>.json` from which `POST /v1/import` rebuilds a lost record, restores in
 `RESTORE_DIR`, shipped WAL segments in `WAL_SHIP_DIR/<source>/` with `manifest.json` (optional).
-Migrations: two (1: the `backups` table; 2: copy state `copy_status`/`copy_attempts`/`copy_next_at` and
+Migrations: three (3: `authenticated`, 0 for a record imported without a valid signature; 1: the `backups` table; 2: copy state `copy_status`/`copy_attempts`/`copy_next_at` and
 `key_id`, filled from the old media columns, encrypted rows get key id `default`), by `user_version`,
 snapshot before upgrading, no down migrations.
 
@@ -96,7 +96,10 @@ is not running (its `/health` does not answer and a `BEGIN IMMEDIATE` probe with
 back at once, finds no writer; `force` overrides) and takes a safety backup first. Encryption keys are
 picked by the key id on each record; `POST /v1/rekey` (unscoped admin) re-encrypts crash-safely. Media
 downloads only ever contact `MEDIA_URL`. An import trusts nothing on disk: names, folders, links, every
-manifest field, size and SHA-256 are checked, and existing records are never changed.
+manifest field, size and SHA-256 are checked, and existing records are never changed. With `BACKUP_KEYS` manifests carry
+an HMAC (key derived by HKDF from the active one) and only valid ones are registered; the rest need
+`allowUnauthenticated`, stay marked `authenticated: false` and are never pulled by a standby. Without keys
+authenticity cannot be established and every import is marked so.
 
 ## Scaling model
 **B — single-node stateful.** One process per `DB_PATH` and per host whose files it reads.

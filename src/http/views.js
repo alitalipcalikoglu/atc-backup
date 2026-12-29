@@ -8,7 +8,7 @@ export class Views {
   /** @param {import('../types.js').BackupRow} b */
   static backup(b) {
     return {
-      id: b.id, source: b.source, status: b.status, trigger: b.trigger, format: b.format, encrypted: b.encrypted === 1, file: b.file, size: b.size === null ? null : Number(b.size), sha256: b.sha256, pages: b.pages === null ? null : Number(b.pages),
+      id: b.id, source: b.source, status: b.status, trigger: b.trigger, format: b.format, encrypted: b.encrypted === 1, authenticated: b.authenticated === 1, file: b.file, size: b.size === null ? null : Number(b.size), sha256: b.sha256, pages: b.pages === null ? null : Number(b.pages),
       error: b.error, createdBy: b.created_by, startedAt: Views.iso(b.started_at), finishedAt: Views.iso(b.finished_at),
       durationMs: b.finished_at === null ? null : Number(b.finished_at) - Number(b.started_at),
       verifiedAt: Views.iso(b.verified_at), verified: b.verify_ok === null ? null : b.verify_ok === 1,

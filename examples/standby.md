@@ -19,7 +19,7 @@ npm run standby -- atc-auth /srv/atc-auth/data/auth.db
 
 What it does, per run:
 
-1. Asks the primary for the newest successful backup of the source (`GET /v1/backups?source=…&status=ok&safety=false&limit=1`). `pre-restore` safety copies are left out: they hold the state a live restore on the primary replaced.
+1. Asks the primary for the newest successful backup of the source (`GET /v1/backups?source=…&status=ok&safety=false&authenticated=true&limit=1`). `pre-restore` safety copies are left out: they hold the state a live restore on the primary replaced. So are backups imported without a valid signature (`authenticated: false`).
 2. Skips everything when `<target>.standby.json` already names that backup.
 3. Downloads it (abandoned after 30 minutes, or as soon as it grows past the size the primary recorded), compares the SHA-256 with the one the primary recorded, decrypts it when needed, and runs `PRAGMA integrity_check`.
 4. Removes a stale `-wal`/`-shm`, renames the file into place, and writes `<target>.standby.json` (backup id, checksum, times).

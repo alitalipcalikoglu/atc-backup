@@ -38,7 +38,7 @@ test('standby: pulls the newest verified snapshot, swaps it in, skips when curre
     const puller = new StandbyPull({ url: 'http://primary.test/', apiKey: 'k'.repeat(40), fetchImpl });
 
     assert.deepEqual(await puller.pull('atc-auth', target), { status: 'updated', backupId: backup.id, sha256 });
-    assert.match(seen[0], /^http:\/\/primary\.test\/v1\/backups\?source=atc-auth&status=ok&safety=false&limit=1 Bearer k{40}$/);
+    assert.match(seen[0], /^http:\/\/primary\.test\/v1\/backups\?source=atc-auth&status=ok&safety=false&authenticated=true&limit=1 Bearer k{40}$/);
     const copy = new DatabaseSync(target, { readOnly: true });
     assert.equal(/** @type {any} */ (copy.prepare('SELECT v FROM t').get()).v, 'from-primary');
     copy.close();

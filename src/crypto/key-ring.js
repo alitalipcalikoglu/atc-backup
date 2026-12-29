@@ -1,3 +1,4 @@
+import { createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { Cipher } from './cipher.js';
 
 /**
@@ -51,6 +52,25 @@ export class KeyRing {
 
   /** The cipher of a key id, or null when the id is not configured. @param {string} id */
   get(id) { return this.ciphers.get(id) ?? null; }
+
+  /**
+   * HMAC-SHA256 of `text` with a key derived from the active one (never the encryption key itself), or null without keys.
+   * @param {string} text @returns {{ keyId: string, mac: string }|null}
+   */
+  sign(text) {
+    return this.active && this.activeId ? { keyId: this.activeId, mac: KeyRing.#mac(this.active, text).toString('hex') } : null;
+  }
+
+  /** Whether `mac` is the HMAC of `text` under a key of this ring. @param {string} keyId @param {string} text @param {string} mac 64 hex characters */
+  signed(keyId, text, mac) {
+    const cipher = this.get(keyId);
+    return cipher !== null && /^[0-9a-f]{64}$/.test(mac) && timingSafeEqual(KeyRing.#mac(cipher, text), Buffer.from(mac, 'hex'));
+  }
+
+  /** @param {Cipher} cipher @param {string} text */
+  static #mac(cipher, text) {
+    return createHmac('sha256', Buffer.from(hkdfSync('sha256', cipher.key, '', 'atc-backup manifest v1', 32))).update(text).digest();
+  }
 
   /** Configured key ids, in configuration order. */
   ids() { return [...this.ciphers.keys()]; }

@@ -153,7 +153,7 @@ test('API: POST /v1/import is for unscoped admin keys and is audited with counts
   assert.equal(res.statusCode, 200, res.body);
   assert.deepEqual([JSON.parse(res.body).imported, JSON.parse(res.body).files], [1, 1]);
   const e = audit.buffer.at(-1);
-  assert.deepEqual([e?.action, e?.target, e?.meta], ['atc-backup.backups.import', { type: 'backups', id: 'backup-dir' }, { files: 1, imported: 1, skipped: 0, interrupted: false }]);
+  assert.deepEqual([e?.action, e?.target, e?.meta], ['atc-backup.backups.import', { type: 'backups', id: 'backup-dir' }, { files: 1, imported: 1, unauthenticated: 1, skipped: 0, interrupted: false }]);
 });
 
 test('reconcile: named orphans are deleted, everything else is kept with a reason', async (t) => {

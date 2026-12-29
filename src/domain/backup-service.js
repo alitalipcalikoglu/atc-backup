@@ -114,10 +114,10 @@ export class BackupService {
     return (last.finishedAt ?? last.startedAt) + Math.min(BackupService.RETRY_BASE_MS * 2 ** (this.store.failuresInARow(sourceId) - 1), every);
   }
 
-  /** Whether backups of a source are copied to atc-media. @param {string} sourceId @returns {import('../types.js').MediaCopyState} */
+  /** Whether backups of a source are copied to atc-media; those of a source that is not configured (any more) never are, because nothing says they may be. @param {string} sourceId @returns {import('../types.js').MediaCopyState} */
   mediaCopy(sourceId) {
     if (!this.media) return 'off';
-    if (this.config.media?.exclude.includes(sourceId)) return 'excluded';
+    if (!this.config.sources.some((s) => s.id === sourceId) || this.config.media?.exclude.includes(sourceId)) return 'excluded';
     return this.selfContaining.has(sourceId) ? 'self-containing' : 'on';
   }
 
@@ -503,7 +503,7 @@ export class BackupService {
     const row = this.#okRow(id);
     if (!this.media) throw new BackupError('INVALID_STATE', 'copies to atc-media are off (MEDIA_URL is not set)');
     const state = this.mediaCopy(row.source);
-    if (state !== 'on') throw new BackupError('INVALID_STATE', state === 'excluded' ? `"${row.source}" is in MEDIA_COPY_EXCLUDE; its backups are not copied` : BackupService.SELF_CONTAINING);
+    if (state !== 'on') throw new BackupError('INVALID_STATE', state === 'excluded' ? `"${row.source}" is in MEDIA_COPY_EXCLUDE or no longer configured; its backups are not copied` : BackupService.SELF_CONTAINING);
     if (row.copy_status === 'stored') throw new BackupError('INVALID_STATE', `backup "${id}" already has a stored copy; POST /v1/reconcile re-queues copies missing in atc-media`);
     return this.#serial(async () => {
       this.store.copyQueue(id, this.now());
@@ -515,7 +515,7 @@ export class BackupService {
   /**
    * Compare the records with atc-media. A backup without a stored copy adopts a file of the same name, size and
    * SHA-256 that no record names (an upload whose answer was lost, or records rebuilt by `importFiles`);
-   * otherwise a copy that is missing, has another size or gave up is queued again. Backups of sources that
+   * otherwise a copy that is missing, has another size or checksum, or gave up is queued again. Backups of sources that
    * are not copied are left alone. Files of this service's media key that no record names are reported as orphans.
    * `deleteOrphans` deletes the named ones: only files that carry a backup file name, that still no record
    * names when their turn comes in the serial queue, and whose backup is not lying unregistered in
@@ -543,7 +543,7 @@ export class BackupService {
     let adopted = 0;
     for (const row of rows) {
       const file = row.media_id ? files.get(row.media_id) : undefined;
-      if (row.copy_status === 'stored' && file && file.size === Number(row.size)) { stored += 1; continue; }
+      if (row.copy_status === 'stored' && file && file.size === Number(row.size) && file.sha256 === row.sha256) { stored += 1; continue; }
       if (row.copy_status === 'pending') continue; // already queued
       // Re-read: a copy may have finished while atc-media was being listed.
       const fresh = this.store.get(row.id);
@@ -598,15 +598,20 @@ export class BackupService {
    * Register backup files that lie in BACKUP_DIR without a record, from the manifests beside them: the way
    * back after this service lost its own database. Everything read from disk is checked (`BackupManifest`:
    * every field, and that name, folder and manifest agree; the file is a regular one of the recorded size
-   * and SHA-256). A record that exists is never changed, nothing on disk is moved or deleted. One file per
+   * and SHA-256; an encrypted one is opened with its key). With BACKUP_KEYS the manifest must also carry a
+   * signature by a key of the ring. `allowUnauthenticated` takes files without one, or whose key is not
+   * configured; they stay marked (`authenticated` false), as every import does on a service without keys,
+   * where nothing can be proven. A signature that does not hold is always refused. A record that exists is never changed, nothing on disk is moved or deleted. One file per
    * serial step, so backups interleave. Folders of sources that are not configured are not read.
+   * @param {{ allowUnauthenticated?: boolean }} [o]
    */
-  async importFiles() {
+  async importFiles({ allowUnauthenticated = false } = {}) {
     if (this.importing) throw new BackupError('BUSY', 'an import is already running');
     this.#assertRunning();
     this.importing = true;
     let files = 0;
     let registered = 0;
+    let unauthenticated = 0;
     let interrupted = false;
     /** @type {string[]} */ const imported = [];
     /** @type {{ source: string, file: string, reason: string }[]} */ const skipped = [];
@@ -618,7 +623,9 @@ export class BackupService {
           files += 1;
           if (this.store.filesOf(s.id).has(name)) { registered += 1; continue; }
           try {
-            imported.push(await this.#serial(() => this.#importOne(s.id, name)));
+            const row = await this.#serial(() => this.#importOne(s.id, name, allowUnauthenticated));
+            imported.push(row.id);
+            if (row.unauthenticated !== null) unauthenticated += 1;
           } catch (err) {
             if (this.stopping.signal.aborted) { interrupted = true; break; }
             skipped.push({ source: s.id, file: name, reason: err instanceof Error ? err.message : String(err) });
@@ -629,21 +636,27 @@ export class BackupService {
       this.importing = false;
     }
     const max = BackupService.RECONCILE_LIST_MAX;
-    return { files, registered, imported: imported.length, importedIds: imported.slice(0, max), skipped: skipped.length, skippedFiles: skipped.slice(0, max), interrupted };
+    return { files, registered, imported: imported.length, importedIds: imported.slice(0, max), unauthenticated, skipped: skipped.length, skippedFiles: skipped.slice(0, max), interrupted };
   }
 
-  /** @param {string} source @param {string} name @returns {Promise<string>} id of the new record; throws the reason a file is skipped */
-  async #importOne(source, name) {
+  /** @param {string} source @param {string} name @param {boolean} allowUnauthenticated @returns {Promise<import('../types.js').ImportRow>} the new record; throws the reason a file is skipped */
+  async #importOne(source, name, allowUnauthenticated) {
     const dir = join(this.config.backupDir, source);
-    const m = await BackupManifest.read(dir, source, name, this.now());
+    const m = await BackupManifest.read(dir, source, name, this.now(), this.keys);
+    const cipher = m.key_id === null ? null : this.keys.get(m.key_id);
+    if (!allowUnauthenticated) {
+      if (m.key_id !== null && !cipher) throw new Error(`the file is encrypted with key "${m.key_id}", which is not in BACKUP_KEYS`);
+      if (m.unauthenticated !== null && (this.keys.enabled || m.unauthenticated !== BackupManifest.UNSIGNED)) throw new Error(m.unauthenticated);
+    }
     if (this.store.get(m.id)) throw new Error(`a record "${m.id}" exists already`);
     const path = join(dir, name);
     const st = await lstat(path).catch(() => null);
     if (!st?.isFile()) throw new Error('not a regular file');
     if (st.size !== m.size) throw new Error(`the file has ${st.size} bytes, its manifest says ${m.size}`);
     if ((await BackupService.sha256(path, this.stopping.signal)) !== m.sha256) throw new Error('the file does not match the checksum in its manifest');
+    if (cipher) await cipher.plainSha256(path, this.stopping.signal); // throws unless the authentication tag holds
     if (!this.store.importRow(m)) throw new Error(`a record "${m.id}" exists already`);
-    return m.id;
+    return m;
   }
 
   /**
@@ -716,7 +729,7 @@ export class BackupService {
       const { size } = await stat(tmp);
       if (signal.aborted) throw new BackupError('SHUTTING_DOWN', 'the service is shutting down');
       await rename(tmp, join(dir, name));
-      await BackupManifest.write(dir, { ...row, file: name, size, sha256, key_id: keyId, finished_at: Number(row.finished_at) });
+      await BackupManifest.write(dir, { ...row, file: name, size, sha256, key_id: keyId, finished_at: Number(row.finished_at) }, this.keys);
       await BackupService.#fsyncDir(dir);
       if (!this.store.rekeyed(row.id, { file: name, size, sha256, keyId }, this.now())) {
         await BackupService.#removeFile(dir, name); // deleted meanwhile
@@ -726,16 +739,30 @@ export class BackupService {
     } finally {
       await Promise.all([rm(plain, { force: true }), rm(tmp, { force: true })]);
     }
-    if (this.media && this.mediaCopy(row.source) === 'on') {
-      // The old copy is encrypted with the old key: replace it, and delete it only once the new one is stored.
-      const oldMediaId = row.media_id;
-      this.store.copyQueue(row.id, this.now());
-      await this.#upload(row.id);
-      if (oldMediaId && this.store.get(row.id)?.copy_status === 'stored') {
-        await this.media.delete(oldMediaId).catch((err) => this.logger?.warn({ backup: row.id, error: err instanceof Error ? err.message : String(err) }, 'could not delete the atc-media copy written with the old key'));
-      }
-    }
+    await this.#replaceOldCopy(row);
     return true;
+  }
+
+  /**
+   * After a re-encryption the copy in atc-media still opens with the old key: upload the new file (when the
+   * source is copied) and delete the old copy, only once the new one is stored. Throws when the old copy
+   * stays, so the backup is reported under `failed`; no record names it then, and reconcile lists it as an orphan.
+   * @param {BackupRow} old the record before the re-encryption
+   */
+  async #replaceOldCopy(old) {
+    if (this.mediaCopy(old.source) === 'on') {
+      this.store.copyQueue(old.id, this.now());
+      await this.#upload(old.id);
+    } else if (old.copy_status || old.media_id) this.store.copyNone(old.id, null);
+    if (!old.media_id) return;
+    const stays = (/** @type {string} */ why) => new Error(`the backup was re-encrypted, but its atc-media copy "${old.media_id}" written with key "${old.key_id}" is still there (${why}); delete it with POST /v1/reconcile and deleteOrphans`);
+    if (!this.media) throw stays('MEDIA_URL is not set');
+    if (this.store.get(old.id)?.copy_status === 'pending' || this.store.get(old.id)?.copy_status === 'failed') throw stays('the new copy is not stored yet');
+    try {
+      await this.media.delete(old.media_id, this.stopping.signal);
+    } catch (err) {
+      throw stays(err instanceof Error ? err.message : String(err));
+    }
   }
 
   /**
@@ -790,7 +817,8 @@ export class BackupService {
    * interrupted re-encryption (a file no record names beside one of the same backup that a record does
    * name) go, with their manifests and those of files that are gone. Files of backups no record knows at all
    * are kept: a lost or replaced `DB_PATH` must never cost the backups themselves (`importFiles` registers them
-   * again). A backup recorded without a manifest beside its file gets one.
+   * again). A backup recorded without a manifest beside its file gets one, and so does one whose manifest
+   * carries no valid signature although a key is active now (written before the keys, or with a key that is gone).
    */
   async recover() {
     for (const row of this.store.running()) {
@@ -816,8 +844,13 @@ export class BackupService {
     }
     await sweep(this.config.restoreDir, (n) => /^\.(plain|drill)-/.test(n) || BackupService.RESTORE_SCRATCH.test(n));
     for (const row of this.store.okAll()) {
-      if (!row.file || !existsSync(this.pathOf(row)) || existsSync(BackupManifest.nameOf(this.pathOf(row)))) continue;
-      await BackupManifest.write(dirname(this.pathOf(row)), { ...row, file: row.file, size: Number(row.size), sha256: String(row.sha256), finished_at: Number(row.finished_at) })
+      if (!row.file || !existsSync(this.pathOf(row))) continue;
+      const dir = dirname(this.pathOf(row));
+      if (existsSync(BackupManifest.nameOf(this.pathOf(row)))) {
+        if (!row.authenticated || !this.keys.enabled) continue;
+        if (await BackupManifest.read(dir, row.source, row.file, this.now(), this.keys).then((m) => m.unauthenticated === null, () => false)) continue;
+      }
+      await BackupManifest.write(dir, { ...row, file: row.file, size: Number(row.size), sha256: String(row.sha256), finished_at: Number(row.finished_at) }, this.keys)
         .catch((err) => this.logger?.warn({ backup: row.id, error: err instanceof Error ? err.message : String(err) }, 'could not write the manifest of a backup'));
     }
   }
@@ -927,7 +960,7 @@ export class BackupService {
       const format = tree ? 'tar.gz' : 'sqlite';
       const finishedAt = this.now();
       await rename(tmp, join(dir, file));
-      await BackupManifest.write(dir, { ...this.get(id), file, size, sha256, pages, format, key_id: keyId, finished_at: finishedAt });
+      await BackupManifest.write(dir, { ...this.get(id), file, size, sha256, pages, format, key_id: keyId, finished_at: finishedAt }, this.keys);
       await BackupService.#fsyncDir(dir);
       this.store.finishOk(id, { file, size, sha256, pages, format, keyId }, finishedAt);
     } catch (err) {

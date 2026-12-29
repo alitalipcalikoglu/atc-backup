@@ -40,8 +40,8 @@ export class BackupStore {
       lastAttempt: raw.prepare('SELECT status, started_at, finished_at FROM backups WHERE source = ? AND trigger != \'pre-restore\' ORDER BY started_at DESC, id DESC LIMIT 1'),
       failuresInARow: raw.prepare(`SELECT COUNT(*) AS n FROM backups WHERE source = ?1 AND status = 'failed' AND trigger != 'pre-restore'
         AND started_at > COALESCE((SELECT MAX(started_at) FROM backups WHERE source = ?1 AND status = 'ok' AND trigger != 'pre-restore'), -1)`),
-      importRow: raw.prepare(`INSERT INTO backups (id, source, status, trigger, created_by, started_at, finished_at, file, size, sha256, pages, format, encrypted, key_id)
-        VALUES (?, ?, 'ok', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`),
+      importRow: raw.prepare(`INSERT INTO backups (id, source, status, trigger, created_by, started_at, finished_at, file, size, sha256, pages, format, encrypted, key_id, authenticated)
+        VALUES (?, ?, 'ok', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`),
     };
     this.raw = raw;
   }
@@ -136,7 +136,7 @@ export class BackupStore {
    * @param {import('../types.js').ImportRow} b @returns {boolean} false when a record with this id exists
    */
   importRow(b) {
-    return Number(this.stmt.importRow.run(b.id, b.source, b.trigger, b.created_by, b.started_at, b.finished_at, b.file, b.size, b.sha256, b.pages, b.format, b.key_id === null ? 0 : 1, b.key_id).changes) === 1;
+    return Number(this.stmt.importRow.run(b.id, b.source, b.trigger, b.created_by, b.started_at, b.finished_at, b.file, b.size, b.sha256, b.pages, b.format, b.key_id === null ? 0 : 1, b.key_id, b.unauthenticated === null ? 1 : 0).changes) === 1;
   }
 
   /** @returns {Map<string, { lastAt: number, lastOkAt: number|null, okCount: number, bytes: number }>} */
@@ -146,7 +146,7 @@ export class BackupStore {
 
   /**
    * Newest first, keyset paged on (started_at, id).
-   * @param {{ sources: string[]|null, source?: string, status?: string, safety?: boolean, before?: { at: number, id: string }, limit: number }} q
+   * @param {{ sources: string[]|null, source?: string, status?: string, safety?: boolean, authenticated?: boolean, before?: { at: number, id: string }, limit: number }} q
    * @returns {BackupRow[]}
    */
   list(q) {
@@ -156,6 +156,7 @@ export class BackupStore {
     if (q.source) { where.push('source = ?'); args.push(q.source); }
     if (q.status) { where.push('status = ?'); args.push(q.status); }
     if (q.safety !== undefined) where.push(`trigger ${q.safety ? '=' : '!='} 'pre-restore'`);
+    if (q.authenticated !== undefined) { where.push('authenticated = ?'); args.push(q.authenticated ? 1 : 0); }
     if (q.before) { where.push('(started_at < ? OR (started_at = ? AND id < ?))'); args.push(q.before.at, q.before.at, q.before.id); }
     const sql = `SELECT * FROM backups ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY started_at DESC, id DESC LIMIT ?`;
     // Dynamic WHERE: prepared per call, never cached.

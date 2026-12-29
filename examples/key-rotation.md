@@ -34,6 +34,8 @@ bk -X POST $BACKUP/v1/rekey
 
 Pitfalls:
 - Keep every old key until rekey reports no failures: a backup whose key is gone cannot be opened by anyone.
+- The atc-media copy written with the old key is replaced, or just deleted when the source is not copied any more. One that stays (atc-media down, the new copy not stored yet) puts the backup in `failed` although its local file is re-encrypted; delete it with `POST /v1/reconcile` and `deleteOrphans`.
+- Unencrypted backups keep their file, but their manifest is signed with the active key. Start the service once with only the new key while its database is intact: it signs those manifests again.
 - A crash during rekey leaves at most a second file of that backup; the next start removes whichever one the record does not name. The backup itself stays readable with its old key.
-- `failed` entries keep their old key (a missing file, a checksum mismatch). Check them with `POST /v1/backups/:id/verify`.
+- Any other `failed` entry keeps its old key (a missing file, a checksum mismatch). Check them with `POST /v1/backups/:id/verify`.
 - A warm standby reads snapshots by key id too: give it `BACKUP_KEYS` as well (see [standby.md](standby.md)).
