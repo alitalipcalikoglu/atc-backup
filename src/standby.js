@@ -3,6 +3,7 @@ import { createWriteStream, existsSync, readFileSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { ResponseBody } from '@atc-web/atc-service-core/http';
 import { Cipher } from './crypto/cipher.js';
 import { SqliteCheck } from './domain/sqlite-check.js';
 
@@ -42,7 +43,7 @@ export class StandbyPull {
     const headers = { authorization: `Bearer ${this.apiKey}` };
     const list = await this.fetch(`${this.url}/v1/backups?source=${encodeURIComponent(source)}&status=ok&safety=false&authenticated=true&limit=1`, { headers, signal: AbortSignal.timeout(15_000) });
     if (!list.ok) throw new Error(`listing backups failed: HTTP ${list.status}`);
-    const latest = /** @type {{ items: any[] }} */ (await list.json()).items[0];
+    const latest = /** @type {{ items: any[] }} */ (await ResponseBody.json(list)).items[0];
     if (!latest) throw new Error(`no successful backup of ${source} on the primary yet that it made itself or can vouch for`);
     if (latest.format !== 'sqlite') throw new Error(`${source} is a file-tree backup; restore it by hand (see examples/standby.md)`);
     const cipher = latest.encrypted ? this.ciphers.get(String(latest.keyId)) : null;

@@ -1,10 +1,10 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { resolve } from 'node:path';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
+import { WebhookOutClient } from '@atc-web/atc-service-core/events';
 
 import { KeyRing } from './crypto/key-ring.js';
 import { SqliteCheck } from './domain/sqlite-check.js';
-import { EventPublisher } from './events/event-publisher.js';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 /** @typedef {import('./types.js').KeyRole} KeyRole */
@@ -111,7 +111,7 @@ export class Config {
       apiKeys: Config.#parseApiKeys(r.required('BACKUP_API_KEYS'), sources),
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 600, { min: 1 }),
       media: Config.#parseMedia(r, sources),
-      webhookOut: EventPublisher.parseEnv(r, ConfigError),
+      webhookOut: WebhookOutClient.parseEnv(r),
       schedule: {
         intervalMin: r.integer('BACKUP_INTERVAL_MIN', 360, { min: 0, max: 525_600 }),
         retentionCount: r.integer('RETENTION_COUNT', 14, { min: 1, max: 10_000 }),

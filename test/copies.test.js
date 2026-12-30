@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, rmSync } from 'node:fs';
+import { readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -126,6 +126,21 @@ test('MediaClient: downloads through MEDIA_URL with the signed path, caps the si
     /** @type {string[]} */ const ids = [];
     for await (const f of m.list()) ids.push(f.id);
     assert.deepEqual(ids, ['a', 'b']);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test('MediaClient: an answer that breaks off is reported as what it is, not as broken JSON', async () => {
+  const cut = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"file":')); }, pull(c) { c.error(new TypeError('terminated')); } }));
+  const m = new MediaClient({ url: 'https://media.test', apiKey: 'k', timeoutMs: 5_000, exclude: [] }, async (_u, init) => { if (init?.body) for await (const _ of /** @type {any} */ (init.body)); return cut(); });
+  const w = workspace();
+  try {
+    const file = join(w.dir, 'up');
+    writeFileSync(file, 'x');
+    await assert.rejects(m.upload(file, 'up', 'application/octet-stream', new AbortController().signal), /^TypeError: terminated$/);
+    await assert.rejects(m.download('m1', join(w.dir, 'dl'), { maxBytes: 10 }), /^TypeError: terminated$/);
+    await assert.rejects(m.list().next(), /^TypeError: terminated$/);
   } finally {
     w.cleanup();
   }

@@ -4,12 +4,13 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, writeFil
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
+import { EventPublisher } from '@atc-web/atc-service-core/events';
+import { ResponseBody } from '@atc-web/atc-service-core/http';
 import { Archive } from '../archive.js';
 import { KeyRing } from '../crypto/key-ring.js';
 import { BackupManifest } from './backup-manifest.js';
 import { MediaStorageProbe } from './media-storage-probe.js';
 import { SqliteCheck } from './sqlite-check.js';
-import { EventPublisher } from '../events/event-publisher.js';
 import { MediaNotFound } from '../net/media-client.js';
 import { BackupError } from './errors.js';
 
@@ -409,7 +410,7 @@ export class BackupService {
     if (source.ownerUrl) {
       try {
         const res = await this.fetch(`${source.ownerUrl}/health`, { redirect: 'error', signal: AbortSignal.any([this.stopping.signal, AbortSignal.timeout(BackupService.OWNER_PROBE_MS)]) });
-        await res.body?.cancel().catch(() => {});
+        await ResponseBody.discard(res);
         return `its /health answered ${res.status}`;
       } catch { /* not answering: not running, or not reachable from here; the lock probe still runs */ }
     }
