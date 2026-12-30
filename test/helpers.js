@@ -67,6 +67,16 @@ export async function buildApp(dir, overrides, deps = {}, o = {}) {
 }
 
 /**
+ * The name atc-media gives an upload: the last extension is replaced by the one of the type it finds in the bytes.
+ * @param {string} name @param {Buffer} buf
+ */
+export function storedName(name, buf) {
+  const head = buf.subarray(0, 16).toString('latin1');
+  const ext = head === 'SQLite format 3\0' ? 'sqlite' : head.startsWith('\x1f\x8b') ? 'gz' : 'atcbk';
+  return `${name.replace(/\.[A-Za-z0-9]{1,8}$/, '')}.${ext}`;
+}
+
+/**
  * An in-memory atc-media with the MediaClient surface the service uses.
  * @returns {{ files: Map<string, { id: string, name: string, size: number, buf: Buffer }>, upload: any, download: any, list: any, delete: any }}
  */
@@ -76,7 +86,7 @@ export function fakeMedia() {
   let n = 0;
   return {
     files,
-    upload: async (/** @type {string} */ path, /** @type {string} */ name) => { const buf = readFileSync(path); const id = `m${++n}`; files.set(id, { id, name, size: buf.length, buf }); return { id, size: buf.length }; },
+    upload: async (/** @type {string} */ path, /** @type {string} */ name) => { const buf = readFileSync(path); const id = `m${++n}`; files.set(id, { id, name: storedName(name, buf), size: buf.length, buf }); return { id, size: buf.length }; },
     download: async (/** @type {string} */ id, /** @type {string} */ dest) => {
       const f = files.get(id);
       if (!f) throw new MediaNotFound(id);

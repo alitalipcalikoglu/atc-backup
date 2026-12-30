@@ -539,7 +539,7 @@ export class BackupService {
     const now = this.now();
     /** Files a record could adopt, by name. @type {Map<string, { id: string, size: number, sha256: string }[]>} */
     const free = new Map();
-    for (const f of files.values()) if (!this.store.hasMediaId(f.id)) free.set(f.name, [...(free.get(f.name) ?? []), f]);
+    for (const f of files.values()) if (!this.store.hasMediaId(f.id)) { const name = BackupService.nameFromMedia(f.name); free.set(name, [...(free.get(name) ?? []), f]); }
     /** @type {string[]} */ const requeued = [];
     let stored = 0;
     let adopted = 0;
@@ -580,10 +580,11 @@ export class BackupService {
   async #deleteOrphan(id, file) {
     if (!file) return 'atc-media does not list this file';
     if (this.store.hasMediaId(id)) return 'a backup record names this file';
-    const at = file.name.search(/-\d{8}T\d{6}Z-[0-9a-f]{8}\./);
-    const source = at > 0 ? file.name.slice(0, at) : '';
-    if (!/^[a-z][a-z0-9-]{0,63}$/.test(source) || !BackupService.isBackupFileOf(source, file.name)) return 'not a backup file of this service';
-    const stem = BackupService.stemOf(source, file.name);
+    const name = BackupService.nameFromMedia(file.name);
+    const at = name.search(/-\d{8}T\d{6}Z-[0-9a-f]{8}\./);
+    const source = at > 0 ? name.slice(0, at) : '';
+    if (!/^[a-z][a-z0-9-]{0,63}$/.test(source) || !BackupService.isBackupFileOf(source, name)) return 'not a backup file of this service';
+    const stem = BackupService.stemOf(source, name);
     const known = this.store.filesOf(source);
     const local = await readdir(join(this.config.backupDir, source)).catch(() => /** @type {string[]} */ ([]));
     if (![...known].some((n) => BackupService.stemOf(source, n) === stem) && local.some((n) => BackupService.stemOf(source, n) === stem)) return 'its backup lies unregistered in BACKUP_DIR; run POST /v1/import first';
@@ -860,6 +861,15 @@ export class BackupService {
   /** True for a file name this service gives a backup of `source`: `<source>-<stamp>-<8 hex>.db|.tar.gz[.k-<key>].enc`. @param {string} source @param {string} name */
   static isBackupFileOf(source, name) {
     return name.startsWith(`${source}-`) && BackupManifest.FILE_TAIL.test(name.slice(source.length));
+  }
+
+  /**
+   * The name a file had here before atc-media replaced its last extension by the one of the type it found
+   * in the bytes: `.db` is stored as `.sqlite`, `.enc` as `.atcbk`; `.tar.gz` stays.
+   * @param {string} name
+   */
+  static nameFromMedia(name) {
+    return name.replace(/\.sqlite$/, '.db').replace(/\.atcbk$/, '.enc');
   }
 
   /** The part of a backup file name that stays across re-encryptions (`<source>-<stamp>-<8 hex>.db`), or '' for other names. @param {string} source @param {string} name */

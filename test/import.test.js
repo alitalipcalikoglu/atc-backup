@@ -163,6 +163,7 @@ test('reconcile: named orphans are deleted, everything else is kept with a reaso
   const { service, store } = testService(w.dir, {}, { media });
   const a = await service.run('app', { trigger: 'manual', by: 'x' });
   const left = await service.run('logs', { trigger: 'manual', by: 'x' });
+  assert.match(String(media.files.get(String(left.media_id))?.name), /^logs-.*\.sqlite$/, 'atc-media names a file after its content');
   media.delete = async () => { throw new Error('atc-media responded 503'); };
   await service.delete(left.id);
   media.delete = async (/** @type {string} */ id) => { media.files.delete(id); };

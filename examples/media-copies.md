@@ -9,7 +9,7 @@ MEDIA_API_KEY=<a media key>
 
 atc-media must accept the types: add `application/vnd.sqlite3` (databases), `application/gzip` (trees) and `application/vnd.atc-backup` (encrypted backups) to its `ALLOWED_TYPES`.
 
-After every successful backup (and its retention run), the file is streamed to atc-media as a private file named like the backup. The backup records the result:
+After every successful backup (and its retention run), the file is streamed to atc-media as a private file named like the backup, except for the ending: atc-media names a file after its content, so `.db` is listed there as `.sqlite` and `.enc` as `.atcbk`. The backup records the result:
 
 ```json
 { "media": { "fileId": "f_01J…", "error": null } }
@@ -42,7 +42,7 @@ bk -X POST $BACKUP/v1/reconcile
 ```
 
 ```json
-{ "checked": 42, "mediaFiles": 43, "stored": 40, "requeued": 2, "requeuedIds": ["bk_…", "bk_…"], "orphans": 1, "orphanFiles": [{ "id": "f_01J…", "name": "atc-auth-20261001T000000Z-1a2b3c4d.db", "size": 241664 }] }
+{ "checked": 42, "mediaFiles": 43, "stored": 40, "requeued": 2, "requeuedIds": ["bk_…", "bk_…"], "orphans": 1, "orphanFiles": [{ "id": "f_01J…", "name": "atc-auth-20261001T000000Z-1a2b3c4d.sqlite", "size": 241664 }] }
 ```
 
 Every file of the service's media key is listed and compared with the records. A backup without a stored copy adopts a file with its name, size and SHA-256 that no record names (`adopted`); otherwise a `stored` copy atc-media no longer has (or has with another size) and a `failed` copy are queued again (the worker uploads them). A file no record names is an orphan. Reconcile needs an admin key without a source scope.
