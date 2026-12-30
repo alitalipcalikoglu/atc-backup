@@ -466,13 +466,15 @@ export class BackupService {
     await this.#remove(row);
   }
 
-  /** Back up every source that is due (`nextDueAt`). Called by the scheduler; never throws. */
+  /**
+   * Back up every source that is due (`nextDueAt`; none with BACKUP_INTERVAL_MIN=0), then retry the copies and
+   * run the drills that are due: those concern the manual backups just as well. Called by the scheduler; never throws.
+   */
   async tick() {
-    const every = this.config.schedule.intervalMin * 60_000;
-    if (!every) return;
     for (const s of this.config.sources) {
       if (this.stopping.signal.aborted) return;
-      if (this.busy.has(s.id) || Number(this.nextDueAt(s.id)) > this.now()) continue;
+      const due = this.nextDueAt(s.id);
+      if (due === null || due > this.now() || this.busy.has(s.id)) continue;
       try {
         const row = await this.run(s.id, { trigger: 'schedule', by: 'scheduler' });
         if (row.status !== 'ok') this.logger?.warn({ source: s.id, error: row.error }, 'scheduled backup failed');

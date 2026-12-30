@@ -137,6 +137,21 @@ test('scheduler: due sources are backed up once per interval; recover() fails in
   assert.equal(manual.store.list({ sources: null, limit: 5 }).length, 0, 'interval 0 = manual only');
 });
 
+test('regression: BACKUP_INTERVAL_MIN=0 stops the scheduled backups only; copy retries and the restore drill go on', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const clock = manualClock();
+  let up = false;
+  const media = { upload: async () => { if (!up) throw new Error('503'); return { id: 'm1', size: 1 }; }, delete: async () => {} };
+  const { service, store } = testService(w.dir, { BACKUP_KEYS: `default:${'ab'.repeat(32)}`, BACKUP_INTERVAL_MIN: '0', DRILL_INTERVAL_HOURS: '2' }, { media, now: clock.now });
+  const b = await service.run('app', { trigger: 'manual', by: 'x' });
+  assert.equal(store.get(b.id)?.copy_status, 'pending');
+  up = true;
+  clock.advance(BackupService.COPY_BACKOFF_BASE_MS);
+  await service.tick();
+  assert.deepEqual([store.get(b.id)?.copy_status, store.lastDrilled('app')?.ok, store.list({ sources: null, limit: 5 }).length], ['stored', true, 1]);
+});
+
 test('media: each successful backup is uploaded; failures are recorded; pruning deletes the copy', async (t) => {
   const w = workspace();
   t.after(w.cleanup);

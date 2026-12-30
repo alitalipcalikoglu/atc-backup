@@ -4,7 +4,7 @@ Sources are the live SQLite files this service may read. They come from configur
 
 ```bash
 BACKUP_SOURCES=atc-auth=../atc-auth/data/auth.db,atc-content=../atc-content/data/content.db
-BACKUP_INTERVAL_MIN=360   # every 6 hours; 0 = manual only
+BACKUP_INTERVAL_MIN=360   # every 6 hours; 0 = no scheduled backups; copy retries and restore drills go on
 ```
 
 Relative paths resolve against this service's working directory. Each id must be unique and lowercase; usually it is the owning service id.
