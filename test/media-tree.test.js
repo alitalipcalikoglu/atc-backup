@@ -43,7 +43,8 @@ test('media tree: a tree holding the receiving atc-media is never copied into it
     sizes.push(Number(row.size));
   }
   assert.equal(media.files.size, 0, 'the first copy, which proved it, was deleted again');
-  assert.ok(Math.max(...sizes) - Math.min(...sizes) < 100, `the archive does not grow: ${sizes}`);
+  // The deleted first copy leaves its empty shard directories behind; a kept copy would add a whole archive to every run.
+  assert.ok(sizes[2] - sizes[1] < 100 && sizes[1] - sizes[0] < sizes[0] / 2, `the archive does not grow: ${sizes}`);
   assert.equal(service.mediaCopy('blobs'), 'self-containing');
   assert.deepEqual(events.at(-1), ['ops.backup.failed', 'upload'], 'loud until it is configured');
   assert.throws(() => service.copy(store.okOf('blobs')[0].id), (/** @type {any} */ e) => e.code === 'INVALID_STATE' && /MEDIA_COPY_EXCLUDE/.test(e.message));
