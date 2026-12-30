@@ -1,6 +1,6 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { resolve } from 'node:path';
-import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustProxyHops } from '@atc-web/atc-service-core/config';
+import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
 
 import { KeyRing } from './crypto/key-ring.js';
 import { SqliteCheck } from './domain/sqlite-check.js';
@@ -22,7 +22,7 @@ export class Config {
     this.port = v.port;
     this.host = v.host;
     this.logLevel = v.logLevel;
-    this.trustProxyHops = v.trustProxyHops;
+    this.trustedProxies = v.trustedProxies;
     this.tls = v.tls;
     this.audit = v.audit;
     this.auditDrainMs = v.auditDrainMs;
@@ -98,7 +98,7 @@ export class Config {
       port: r.port('PORT', 3017),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
-      trustProxyHops: parseTrustProxyHops(r),
+      trustedProxies: parseTrustedProxies(r),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
       auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),

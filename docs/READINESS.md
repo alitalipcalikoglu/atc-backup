@@ -84,6 +84,11 @@ the README.
 `backup_process_uptime_seconds`, `events_publish_*`, `audit_forward_*` (with `audit_forward_refused_status`). Scoped keys see only their sources.
 
 ## Logging / tracing
+
+Request lines name the route (`req.url` is its pattern, with generated ids filled in), never the URL: no query string,
+address, search term or token. Error texts lose credentials, path and query of URLs, e-mail addresses and quoted JSON
+input (service-core `LogFields`).
+
 Fastify request logs with request id and trace context, `authorization` redacted; database contents
 never logged.
 
