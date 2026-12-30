@@ -93,7 +93,8 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 | `WAL_SHIP_SOURCES` | every database source | Comma-separated `BACKUP_SOURCES` ids to ship (needs `WAL_SHIP_DIR`) |
 | `WAL_SHIP_INTERVAL_SEC`, `WAL_SHIP_KEEP` | `300`, `288` | Seconds between rounds (5-86400); newest segments kept per source (1-100000) |
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/backup.db`, –, `16384`, `600` | |
-| `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
+| `TRUST_PROXY_HOPS` | `0` | Reverse proxies in front of this service that append to `X-Forwarded-For`; behind atc-gateway `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup |
+| `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
 | `AUDIT_DRAIN_MS` | `5000` | Shutdown budget for delivering the audit backlog (`30s` and the other duration forms are accepted). The force-exit budget is 10 000 (one copy step) + `MEDIA_TIMEOUT_MS` + `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (145 000 ms with media on, 25 000 without); PM2 `kill_timeout` (150 000) must exceed it, see [docs/READINESS.md](docs/READINESS.md) |
