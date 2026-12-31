@@ -9,12 +9,21 @@ import { basename, dirname } from 'node:path';
  * Every method takes an optional `AbortSignal`: aborting it kills the `tar` process (shutdown).
  */
 export class Archive {
-  static ENV = Object.freeze({ ...process.env, COPYFILE_DISABLE: '1' });
+  static ENV = Object.freeze({ ...process.env, COPYFILE_DISABLE: '1', LC_ALL: 'C' });
 
-  /** Pack a file or directory into `dest`. @param {string} path @param {string} dest @param {AbortSignal} [signal] */
-  static create(path, dest, signal) {
+  /** What tar says about a file that changed, shrank or went away while it was read. The archive holds everything else. */
+  static CHANGED = /: (file changed as we read it|File removed before we read it|File shrank by \d+ bytes; padding with zeros|(Cannot stat: )?No such file or directory)$/;
+
+  /**
+   * Pack a file or directory into `dest`. Files of a live tree may change or go away meanwhile: that is
+   * a warning, not a failure, and the caller reads the archive back ({@link check}) in any case.
+   * @param {string} path @param {string} dest @param {AbortSignal} [signal]
+   * @param {readonly string[]} [exclude]  Names directly under `path` that are left out.
+   */
+  static create(path, dest, signal, exclude = []) {
+    const root = `./${basename(path)}`;
     // `./name` so a name starting with a dash is never read as an option.
-    return Archive.#tar(['-czf', dest, '-C', dirname(path), `./${basename(path)}`], signal);
+    return Archive.#tar(['-czf', dest, ...exclude.map((name) => `--exclude=${root}/${name}`), '-C', dirname(path), root], signal, (line) => Archive.CHANGED.test(line) && line.includes(`${root}/`));
   }
 
   /** Fails when the archive is truncated or corrupt (gzip CRC and tar structure are both read). @param {string} file @param {AbortSignal} [signal] */
@@ -53,13 +62,25 @@ export class Archive {
     });
   }
 
+  /** tar's closing remark about an earlier message says nothing by itself. @param {string} stderr @param {(line: string) => boolean} harmless */
+  static #onlyHarmless(stderr, harmless) {
+    const lines = stderr.split('\n').filter((l) => l.trim() && !/^(bsd)?tar: (Error exit delayed from previous errors|error exit delayed from previous errors)\.?$/.test(l));
+    return lines.length > 0 && lines.every(harmless);
+  }
+
   static #stopped() { return new Error('tar stopped: the service is shutting down'); }
 
-  /** For create and extract, which print nothing on success. @param {string[]} args @param {AbortSignal} [signal] @returns {Promise<string>} */
-  static #tar(args, signal) {
+  /**
+   * For create and extract, which print nothing on success.
+   * @param {string[]} args @param {AbortSignal} [signal]
+   * @param {(line: string) => boolean} [harmless]  With exit code 1 (GNU tar: "some files differ") and nothing but such lines, tar did its work.
+   * @returns {Promise<string>}
+   */
+  static #tar(args, signal, harmless) {
     return new Promise((resolve, reject) => {
       execFile('tar', args, { env: Archive.ENV, maxBuffer: 1024 * 1024, signal }, (err, stdout, stderr) => {
         if (err && signal?.aborted) reject(Archive.#stopped());
+        else if (err && err.code === 1 && harmless && Archive.#onlyHarmless(String(stderr), harmless)) resolve(stdout);
         else if (err) reject(new Error(`tar failed: ${String(stderr || err.message).trim().split('\n')[0].slice(0, 200)}`));
         else resolve(stdout);
       });

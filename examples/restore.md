@@ -9,7 +9,7 @@ bk -X POST $BACKUP/v1/backups/bk_m1x2y3z4a1b2c3d4e5f60718/restore -d '{"target":
 ```
 
 ```json
-{ "backup": { "...": "..." }, "live": false, "target": "auth-check.db", "size": 241664, "sha256": "9f2c…", "safetyBackupId": null }
+{ "backup": { "...": "..." }, "live": false, "target": "auth-check.db", "size": 241664, "sha256": "9f2c…", "safetyBackupId": null, "damagedCopy": null }
 ```
 
 The file is written to `RESTORE_DIR/auth-check.db` (0600). Inspect it with `sqlite3`, or point a stopped service's `DB_PATH` at it. An existing file answers `409 TARGET_EXISTS` unless you pass `"overwrite": true`. `target` is a plain file name: no slashes, no leading dot.
@@ -39,7 +39,15 @@ While the service still runs the restore is refused:
 
 Two checks, in order: the owner's `/health` from `BACKUP_OWNER_URLS=atc-auth=https://auth.internal:3001` (any answer within 2 s counts as running), then a lock probe on the database file: `BEGIN IMMEDIATE` with `busy_timeout = 0`, rolled back at once, so the probe never keeps the lock and never waits. `"force": true` skips both, for an owner you know is stopped but whose `/health` is answered by something else (a load balancer).
 
-What happens: a `pre-restore` safety backup of the current file is taken first (if that fails, nothing is restored), the backup is copied next to the live file, checked again, the old `-wal`/`-shm` files are removed and the copy is renamed over the live file in one step.
+What happens: a `pre-restore` safety backup of the current file is taken first (if that fails, nothing is restored, except for a damaged file, below), the backup is copied next to the live file, checked again, the old `-wal`/`-shm` files are removed and the copy is renamed over the live file in one step.
+
+When the live file is damaged (`integrity check failed`, `database disk image is malformed`, `file is not a database`) no safety backup of it can be made. It is then copied byte for byte into `RESTORE_DIR`, with its `-wal` or `-journal` file, and the restore goes on:
+
+```json
+{ "live": true, "target": "atc-auth", "safetyBackupId": null, "damagedCopy": "atc-auth-damaged-20261231T101500Z-3f9a1c.db", "...": "..." }
+```
+
+`sqlite3 <copy> .recover` may still get rows out of it. Nothing deletes these copies: remove them when you are done. The failed safety backup stays in the list with its error, and raises `ops.backup.failed`.
 
 Pitfalls:
 - `confirm` must equal the backup's source id, and `target` cannot be combined with `live` (`400 INVALID_ARGUMENT`).

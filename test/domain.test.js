@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -295,4 +295,35 @@ test('media: a failed copy is retried with bounded backoff up to COPY_RETRY_MAX;
   const written = statSync(join(service.config.restoreDir, 'plain.db')).size;
   assert.equal(r.size, written, 'the size of the written copy');
   assert.notEqual(r.size, Number(b.size), 'the encrypted file is larger');
+});
+
+test('restore live: a damaged live database is kept as it is and replaced; a safety backup that fails for another reason stops the restore', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const { service, config } = testService(w.dir, { ALLOW_LIVE_RESTORE: 'true' });
+  const path = join(w.dir, 'app.db');
+  const row = await service.run('app', { trigger: 'manual', by: 'x' });
+  w.live.app.close();
+  const live = { live: true, confirm: 'app', by: 'x' };
+  const good = readFileSync(path);
+  const page = Buffer.from(good);
+  page.fill(0xff, 4096 + 8);
+  for (const damaged of [page, Buffer.from('this is no database at all, whatever its name says')]) {
+    writeFileSync(path, damaged);
+    writeFileSync(`${path}-wal`, 'wal');
+    const r = await service.restore(row.id, live);
+    assert.equal(r.safetyBackupId, null);
+    assert.match(String(r.damagedCopy), /^app-damaged-.*\.db$/);
+    assert.deepEqual(readFileSync(join(config.restoreDir, String(r.damagedCopy))), damaged);
+    assert.equal(existsSync(join(config.restoreDir, `${r.damagedCopy}-wal`)), true, 'as it was before SQLite touched it');
+    assert.equal(count(path), 2, 'the live database is the backup again');
+  }
+  const kept = readdirSync(config.restoreDir).length;
+  assert.equal((await service.restore(row.id, live)).damagedCopy, null);
+  assert.equal(readdirSync(config.restoreDir).length, kept, 'nothing is left of a restore over a sound file');
+  // The live file is fine, but its safety copy cannot be written.
+  const { service: full } = testService(w.dir, { ALLOW_LIVE_RESTORE: 'true', BACKUP_DIR: join(w.dir, 'b3') });
+  const other = await full.run('app', { trigger: 'manual', by: 'x' });
+  full.config = /** @type {any} */ ({ ...full.config, schedule: { ...full.config.schedule, timeoutMs: 0 } });
+  await assert.rejects(full.restore(other.id, live), code('INVALID_STATE'));
 });

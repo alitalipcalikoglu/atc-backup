@@ -32,6 +32,12 @@ export class BackupService {
   static FAILED_KEPT = 50;
   /** Safety copies (`pre-restore`) kept per source; they do not count against RETENTION_COUNT. */
   static SAFETY_KEPT = 3;
+
+  /** Journals that belong to a database file's content; `-shm` is only an index SQLite rebuilds. */
+  static JOURNALS = Object.freeze(['-wal', '-journal']);
+
+  /** Errors of a safety backup that say the live file itself is damaged: there is nothing a restore could spoil. */
+  static DAMAGED = /^integrity check failed|malformed|file is not a database/;
   /** First retry of a failed copy to atc-media after this long; each further retry waits twice as long, up to COPY_BACKOFF_MAX_MS. */
   static COPY_BACKOFF_BASE_MS = 60_000;
   static COPY_BACKOFF_MAX_MS = 3_600_000;
@@ -302,7 +308,7 @@ export class BackupService {
    * (`overwrite` replaces an existing one). With `live`, replace the source's live database instead; needs
    * ALLOW_LIVE_RESTORE, `confirm` equal to the source id, an owner that is not running (its `/health` from
    * BACKUP_OWNER_URLS does not answer and no connection holds the write lock) unless `force`, and takes a
-   * safety backup first. Trees are never restored live: they are unpacked next to the others and put in
+   * safety backup first; a live file too damaged for one is kept as it is under RESTORE_DIR (`damagedCopy`). Trees are never restored live: they are unpacked next to the others and put in
    * place by a person. `from: 'media'` restores the atc-media copy instead of the local file: it is
    * downloaded to a temporary file, checked against the recorded size and SHA-256, then written out the same way.
    * @param {string} id
@@ -333,8 +339,12 @@ export class BackupService {
     }
     return this.#serial(async () => {
       /** @type {string|null} */ let downloaded = null;
+      /** @type {string|null} */ let damagedCopy = null;
+      const rawName = `${o.live ? row.source : ''}-damaged-${BackupManifest.stamp(this.now())}-${randomBytes(3).toString('hex')}.db`;
       try {
         if (source && existsSync(source.path)) {
+          // Before anything opens the file: SQLite may drop the journal of a damaged database on its own.
+          await this.#keepRaw(source, rawName, BackupService.JOURNALS);
           const owner = await this.ownerRunning(source);
           if (owner && !o.force) throw new BackupError('OWNER_RUNNING', `the owner of "${source.id}" is running (${owner}); stop it first, or pass force`, { detectedBy: owner });
         }
@@ -354,7 +364,11 @@ export class BackupService {
             safetyBackupId = BackupService.#id(this.now());
             this.store.insert(safetyBackupId, source.id, 'pre-restore', o.by, this.now());
             const safety = await this.#backupInto(source, safetyBackupId);
-            if (safety.status !== 'ok') throw new BackupError('INVALID_STATE', `the safety backup of the live database failed (${safety.error}); nothing was restored`, { safetyBackupId });
+            if (safety.status !== 'ok' && !this.stopping.signal.aborted && BackupService.DAMAGED.test(String(safety.error))) {
+              await this.#keepRaw(source, rawName, ['']);
+              damagedCopy = rawName;
+              this.logger?.warn({ source: source.id, copy: rawName }, 'the live database is damaged; it was kept as it is in RESTORE_DIR before the restore');
+            } else if (safety.status !== 'ok') throw new BackupError('INVALID_STATE', `the safety backup of the live database failed (${safety.error}); nothing was restored`, { safetyBackupId });
           }
         } else {
           dest = join(this.config.restoreDir, /** @type {string} */ (o.target));
@@ -393,12 +407,29 @@ export class BackupService {
         } finally {
           await rm(tmp, { recursive: true, force: true });
         }
-        return { backup: this.get(row.id), live: Boolean(source), target: source ? source.id : /** @type {string} */ (o.target), size: plainSize, sha256: plainSha, safetyBackupId, from: fromMedia ? 'media' : 'local' };
+        return { backup: this.get(row.id), live: Boolean(source), target: source ? source.id : /** @type {string} */ (o.target), size: plainSize, sha256: plainSha, safetyBackupId: damagedCopy ? null : safetyBackupId, damagedCopy, from: fromMedia ? 'media' : 'local' };
       } finally {
         if (downloaded) await rm(downloaded, { force: true });
+        if (source && !damagedCopy) await Promise.all(BackupService.JOURNALS.map((x) => rm(join(this.config.restoreDir, `${rawName}${x}`), { force: true })));
         if (source) this.busy.delete(source.id);
       }
     });
+  }
+
+  /**
+   * Copy parts of a live database byte for byte into RESTORE_DIR, so whatever can still be salvaged from a
+   * damaged one outlives the restore. A failure stops the restore.
+   * @param {Source} source @param {string} name @param {readonly string[]} parts File name suffixes; missing files are skipped.
+   */
+  async #keepRaw(source, name, parts) {
+    await BackupService.#privateDir(this.config.restoreDir);
+    for (const x of parts) {
+      if (!existsSync(`${source.path}${x}`)) continue;
+      const to = join(this.config.restoreDir, `${name}${x}`);
+      await this.#copy(`${source.path}${x}`, to);
+      await BackupService.#fsync(to);
+    }
+    await BackupService.#fsyncDir(this.config.restoreDir);
   }
 
   /**
@@ -935,7 +966,7 @@ export class BackupService {
       await writeFile(plainTmp, '', { mode: 0o600, flag: 'wx' });
       /** @type {number|null} */ let pages = null;
       if (tree) {
-        await Archive.create(source.path, plainTmp, signal);
+        await Archive.create(source.path, plainTmp, signal, source.exclude);
         await chmod(plainTmp, 0o600);
         await Archive.check(plainTmp, signal).catch((err) => { throw signal.aborted ? err : new BackupError('INTEGRITY_FAILED', `integrity check failed: ${err.message}`); });
       } else {

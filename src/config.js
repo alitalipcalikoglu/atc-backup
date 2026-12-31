@@ -84,6 +84,7 @@ export class Config {
       if (sources.some((s) => s.path === t.path)) throw new ConfigError(`BACKUP_TREES path "${t.path}" is also a BACKUP_SOURCES path`);
       sources.push(t);
     }
+    Config.#parseTreeExclude(r, sources);
     const backupDir = resolve(r.optional('BACKUP_DIR') || './data/backups');
     const restoreDir = resolve(r.optional('RESTORE_DIR') || './data/restores');
     for (const s of sources) {
@@ -214,9 +215,25 @@ export class Config {
       const abs = resolve(path);
       if (out.some((s) => s.id === id)) throw new ConfigError(`${name} id "${id}" is listed twice`);
       if (out.some((s) => s.path === abs)) throw new ConfigError(`${name} path "${path}" is listed twice`);
-      out.push({ id, path: abs, kind, ownerUrl: null });
+      out.push({ id, path: abs, kind, exclude: [], ownerUrl: null });
     }
     return out;
+  }
+
+  /**
+   * `BACKUP_TREE_EXCLUDE=id=name|name,...`: scratch directories (or files) directly under a tree's path that
+   * its archive leaves out. Plain names only, so none of them means a pattern to `tar`.
+   * @param {EnvReader} r @param {Source[]} sources
+   */
+  static #parseTreeExclude(r, sources) {
+    for (const entry of r.optional('BACKUP_TREE_EXCLUDE').split(',').map((x) => x.trim()).filter(Boolean)) {
+      const [, id, list] = /^([^=]+)=(.+)$/.exec(entry) ?? [];
+      const source = sources.find((s) => s.id === id && s.kind === 'tree');
+      if (!source) throw new ConfigError(`BACKUP_TREE_EXCLUDE entry "${entry}" needs id=name|name with a BACKUP_TREES id`);
+      const names = list.split('|').map((x) => x.trim());
+      for (const name of names) if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/.test(name)) throw new ConfigError(`BACKUP_TREE_EXCLUDE "${id}": "${name}" is not a plain file or directory name`);
+      source.exclude = Object.freeze([...new Set([...source.exclude, ...names])]);
+    }
   }
 
   /**

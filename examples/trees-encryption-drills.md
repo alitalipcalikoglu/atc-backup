@@ -6,10 +6,13 @@
 
 ```bash
 BACKUP_TREES=media-files=../atc-media/data/files,auth-keys=../atc-auth/keys,audit-keys=../atc-audit/keys
+BACKUP_TREE_EXCLUDE=media-files=tmp|uploads|trash   # atc-media's scratch directories
 MEDIA_COPY_EXCLUDE=media-files   # when MEDIA_URL is that same atc-media
 ```
 
 Each tree is packed into one `.tar.gz` by the system `tar` (no shell, fixed arguments), checked by reading it back, checksummed and then handled like any backup: retention, download, verify, media copy (not for a tree that holds the receiving atc-media itself, see [media-copies.md](media-copies.md#sources-that-are-not-copied)). `GET /v1/sources` shows `kind: "tree"`. A tree backup is a full archive each time; a very large directory takes time and space accordingly.
+
+A tree in use changes while it is packed. A file that is written, cut short or deleted at that moment does not fail the backup: the archive holds all others, and is read back in full before it counts. Leave directories that only hold unfinished work out with `BACKUP_TREE_EXCLUDE`.
 
 ```bash
 bk -X POST $BACKUP/v1/sources/auth-keys/backups
@@ -30,6 +33,8 @@ New backups are stored AES-256-GCM encrypted (`app-20261014T020000Z-ab12cd34.db.
 BACKUP_KEYS=k1:... npm run decrypt -- app-....db.enc app.db
 # several keys: every one is tried; BACKUP_KEY_ID=<the backup's keyId> picks one
 ```
+
+The output appears under its name only once it is complete and authenticated. A wrong key leaves an existing output file alone; naming the backup itself as output is refused.
 
 Pitfalls:
 - The integrity check and the drill's row counts run in a child process, never on the service's event loop; shutdown kills it at once. One check is limited to `CHECK_TIMEOUT_MS` (10 min): a database whose check takes longer fails the backup, verify or drill with `the check took longer than … ms (CHECK_TIMEOUT_MS)`. Raise the limit for very large files.

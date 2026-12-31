@@ -17,6 +17,7 @@
  * @property {string} id     Stable name, usually the owning service id (`atc-auth`).
  * @property {string} path   Absolute path of the live SQLite file, or of the file or directory of a tree source.
  * @property {'sqlite'|'tree'} kind  `sqlite`: online backup of a database. `tree`: a file or directory packed into a `.tar.gz`.
+ * @property {readonly string[]} exclude  Trees: names directly under the path that are not packed (`BACKUP_TREE_EXCLUDE`).
  * @property {string|null} ownerUrl  Base URL of the owning service (`BACKUP_OWNER_URLS`); a live restore asks its `/health` first.
  */
 

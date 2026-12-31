@@ -33,6 +33,8 @@ test('Config: rejects bad input', () => {
   bad({ DB_PATH: '/w/app.db' }, /own database/);
   bad({ MEDIA_URL: 'http://media' }, /must be set together/);
   bad({ TLS_KEY_PATH: '/k.pem' }, /must be set together/);
+  bad({ BACKUP_TREES: 'files=/f', BACKUP_TREE_EXCLUDE: 'app=tmp' }, /BACKUP_TREE_EXCLUDE entry "app=tmp"/);
+  for (const name of ['../x', '*', '.', 'a/b', '']) bad({ BACKUP_TREES: 'files=/f', BACKUP_TREE_EXCLUDE: `files=tmp|${name}` }, /not a plain file or directory name/);
   bad({ MEDIA_COPY_EXCLUDE: 'nope' }, /MEDIA_COPY_EXCLUDE "nope" is not a BACKUP_SOURCES or BACKUP_TREES id/);
   bad({ BACKUP_TIMEOUT_MS: '10' }, /BACKUP_TIMEOUT_MS/);
 });

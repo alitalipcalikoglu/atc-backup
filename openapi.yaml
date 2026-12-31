@@ -328,7 +328,8 @@ paths:
         written as `RESTORE_DIR/<target>` (a plain file name; an existing file needs
         `overwrite: true`). With `live: true` the source's live database is replaced: needs
         `ALLOW_LIVE_RESTORE=true` and `confirm` equal to the source id, takes a `pre-restore` safety
-        backup of the current file and removes its stale `-wal`/`-shm` files. Stop the owning
+        backup of the current file and removes its stale `-wal`/`-shm` files. A live file too damaged
+        for a safety backup is copied as it is into RESTORE_DIR instead (`damagedCopy`). Stop the owning
         service before a live restore and start it afterwards: while its `/health`
         (`BACKUP_OWNER_URLS`) answers, or another connection holds the database write lock (a
         `BEGIN IMMEDIATE` probe that never keeps the lock), the restore is `409 OWNER_RUNNING` unless
@@ -357,7 +358,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [backup, live, target, size, sha256, safetyBackupId, from]
+                required: [backup, live, target, size, sha256, safetyBackupId, damagedCopy, from]
                 properties:
                   backup: { $ref: "#/components/schemas/Backup" }
                   live: { type: boolean }
@@ -365,6 +366,7 @@ paths:
                   size: { type: integer, description: Bytes of the restored database file, or of the plain archive for a tree. }
                   sha256: { type: string }
                   safetyBackupId: { type: [string, "null"] }
+                  damagedCopy: { type: [string, "null"], description: "Live restores: file name in RESTORE_DIR of the replaced database when it was too damaged for a safety backup (its `-wal` or `-journal` file lies next to it)." }
                   from: { type: string, enum: [local, media] }
         "400": { description: "`VALIDATION_FAILED`, `INVALID_ARGUMENT` or `KEY_UNKNOWN` (the backup's key id is not configured).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }

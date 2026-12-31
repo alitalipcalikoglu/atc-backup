@@ -183,10 +183,10 @@ export class BackupApi {
       return { backup: Views.backup(r.backup), ok: r.ok, detail: r.detail };
     });
 
-    api.post('/backups/:id/restore', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.restore', target, (r, b) => ({ live: Boolean(/** @type {any} */ (r.body)?.live), target: b?.target, safetyBackupId: b?.safetyBackupId, ...(/** @type {any} */ (r.body)?.from === 'media' ? { from: 'media' } : {}), ...(/** @type {any} */ (r.body)?.force ? { force: true } : {}) })) }, ...admin, schema: { params: Schemas.idParams, body: Schemas.restore } }, async (request) => {
+    api.post('/backups/:id/restore', { config: { idempotent: true, audit: AuditClient.route('atc-backup.backup.restore', target, (r, b) => ({ live: Boolean(/** @type {any} */ (r.body)?.live), target: b?.target, safetyBackupId: b?.safetyBackupId, ...(b?.damagedCopy ? { damagedCopy: b.damagedCopy } : {}), ...(/** @type {any} */ (r.body)?.from === 'media' ? { from: 'media' } : {}), ...(/** @type {any} */ (r.body)?.force ? { force: true } : {}) })) }, ...admin, schema: { params: Schemas.idParams, body: Schemas.restore } }, async (request) => {
       const b = /** @type {{ target?: string, overwrite?: boolean, live?: boolean, confirm?: string, force?: boolean, from?: 'local'|'media' }} */ (request.body ?? {});
       const r = await s.restore(backupOf(request).id, { ...b, by: request.apiKey.id });
-      return { backup: Views.backup(r.backup), live: r.live, target: r.target, size: r.size, sha256: r.sha256, safetyBackupId: r.safetyBackupId, from: r.from };
+      return { backup: Views.backup(r.backup), live: r.live, target: r.target, size: r.size, sha256: r.sha256, safetyBackupId: r.safetyBackupId, damagedCopy: r.damagedCopy, from: r.from };
     });
 
     api.post('/backups/:id/copy', { config: { audit: AuditClient.route('atc-backup.backup.copy', target, (r, b) => ({ source: s.store.get(/** @type {any} */ (r.params).id)?.source, status: b?.backup?.copy?.status })) }, ...admin, schema: { params: Schemas.idParams } }, async (request) => {

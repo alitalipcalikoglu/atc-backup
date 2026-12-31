@@ -88,6 +88,7 @@ Sources, backups, retention, download and verify, restore, media copies, scoped 
 | `ALLOW_LIVE_RESTORE` | `false` | Allow replacing a source's live file |
 | `MEDIA_URL`, `MEDIA_API_KEY`, `MEDIA_TIMEOUT_MS` | empty, empty, `120000` | Copy each backup to atc-media (both or neither; `https` only, `http` with `ALLOW_INSECURE_URLS=true` for a local install). Give the service its own media key: reconcile treats every file of that key as either a copy or an orphan. The timeout bounds one whole upload or download |
 | `MEDIA_COPY_EXCLUDE` | empty | `id,…` of `BACKUP_SOURCES` / `BACKUP_TREES` ids whose backups are never copied to atc-media; an unknown id stops the start. Required in effect for a tree that holds the storage of the atc-media behind `MEDIA_URL` |
+| `BACKUP_TREE_EXCLUDE` | empty | `id=name\|name,…`: names directly under a tree's path that its archive leaves out, e.g. `media-files=tmp\|uploads\|trash` (what atc-media is still receiving or about to delete) |
 | `COPY_RETRY_MAX` | `5` | Retries of a failed copy after the first attempt (0-50), 60 s apart doubling up to 1 h, checked every `TICK_MS` |
 | `WAL_SHIP_DIR` | empty | WAL shipping on: segments go to `<dir>/<source>/`; must lie outside `BACKUP_DIR` and `RESTORE_DIR` |
 | `WAL_SHIP_SOURCES` | every database source | Comma-separated `BACKUP_SOURCES` ids to ship (needs `WAL_SHIP_DIR`) |

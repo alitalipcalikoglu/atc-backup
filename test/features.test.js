@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -193,6 +193,29 @@ test('decrypt CLI: turns a stored encrypted backup back into a database with the
   assert.equal(/** @type {any} */ (await run({ BACKUP_KEYS: '', BACKUP_ENCRYPTION_KEY: KEY }, [service.pathOf(row), join(w.dir, 'z.db')])).code, 2);
 });
 
+test('decrypt CLI: a failure harms neither an existing output nor the backup, whichever name it is given', async (t) => {
+  const { execFile } = await import('node:child_process');
+  const w = workspace();
+  t.after(w.cleanup);
+  const { service } = testService(w.dir, { BACKUP_KEYS: `default:${KEY}` });
+  const stored = service.pathOf(await service.run('app', { trigger: 'manual', by: 'console' }));
+  const bytes = readFileSync(stored);
+  const run = (/** @type {string} */ key, /** @type {string} */ to) => new Promise((resolve) => {
+    execFile(process.execPath, ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, '..', 'src', 'decrypt-cli.js'), stored, to], { env: { ...process.env, BACKUP_KEYS: `default:${key}` } }, (err) => resolve(err ? Number(err.code) : 0));
+  });
+  const out = join(w.dir, 'precious.db');
+  writeFileSync(out, 'precious');
+  assert.equal(await run('cd'.repeat(32), out), 1);
+  assert.equal(readFileSync(out, 'utf8'), 'precious');
+  const alias = join(w.dir, 'alias');
+  symlinkSync(stored, alias);
+  assert.deepEqual([await run(KEY, stored), await run(KEY, alias)], [2, 2]);
+  assert.deepEqual(readFileSync(stored), bytes);
+  assert.equal(await run(KEY, out), 0);
+  assert.equal(await SqliteCheck.integrity(out, { readOnly: true }), 'ok');
+  assert.deepEqual(readdirSync(w.dir).filter((f) => f.endsWith('.partial')), []);
+});
+
 test('Cipher: a source that cannot be read fails the encryption instead of hanging', async (t) => {
   const w = workspace();
   t.after(w.cleanup);
@@ -211,4 +234,38 @@ test('Archive: entries are counted while tar lists them, so a large tree is not 
   assert.equal(await Archive.entries(join(w.dir, 'tree.tar.gz')), 1_501);
   writeFileSync(join(w.dir, 'bad.tar.gz'), 'not gzip');
   await assert.rejects(Archive.check(join(w.dir, 'bad.tar.gz')), /tar failed/);
+});
+
+test('tree backup: a file that changes while tar reads it is no failure, any other complaint is; scratch names stay out', async (t) => {
+  const w = workspace();
+  t.after(w.cleanup);
+  const { Archive } = await import('../src/archive.js');
+  const tree = join(w.dir, 'files');
+  for (const d of ['objects', 'tmp', 'objects/tmp']) mkdirSync(join(tree, d), { recursive: true });
+  for (const f of ['objects/a', 'tmp/b', 'objects/tmp/c']) writeFileSync(join(tree, f), 'x');
+  const { service } = testService(w.dir, { BACKUP_TREES: `files=${tree}`, BACKUP_TREE_EXCLUDE: 'files=tmp|trash' });
+  const row = await service.run('files', { trigger: 'manual', by: 'x' });
+  await service.restore(row.id, { target: 'out', by: 'x' });
+  const out = join(w.dir, 'restores', 'out', 'files');
+  assert.deepEqual([existsSync(join(out, 'objects', 'a')), existsSync(join(out, 'tmp')), existsSync(join(out, 'objects', 'tmp', 'c'))], [true, false, true]);
+
+  // A tar that does its work and then complains as GNU and BusyBox tar do.
+  const bin = join(w.dir, 'bin');
+  mkdirSync(bin);
+  const { execFileSync } = await import('node:child_process');
+  const real = execFileSync('/bin/sh', ['-c', 'command -v tar'], { encoding: 'utf8' }).trim();
+  const complain = (/** @type {string} */ text, code = 1) => writeFileSync(join(bin, 'tar'), `#!/bin/sh\n'${real}' "$@" || exit 9\ncase "$1" in -c*) printf '%s\\n' '${text}' >&2; exit ${code};; esac\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  const env = Archive.ENV;
+  t.after(() => { Archive.ENV = env; });
+  Archive.ENV = Object.freeze({ ...env, PATH: `${bin}:${path}` });
+  const attempt = async () => { const r = await service.run('files', { trigger: 'manual', by: 'x' }); return r.status === 'ok' ? 'ok' : r.error; };
+  for (const text of ['tar: ./files/tmp: file changed as we read it', 'tar: ./files/objects/a: File removed before we read it', 'tar: ./files/objects/a: No such file or directory\ntar: error exit delayed from previous errors']) {
+    complain(text);
+    assert.equal(await attempt(), 'ok', text);
+  }
+  for (const [text, code] of /** @type {[string, number][]} */ ([['tar: ./files/objects/a: Cannot open: Permission denied', 1], ['tar: ./files: No such file or directory', 1], ['tar: ./files/a: file changed as we read it\ntar: ./files/b: Permission denied', 1], ['tar: ./files/tmp: file changed as we read it', 2]])) {
+    complain(text, code);
+    assert.match(String(await attempt()), /tar failed/, text);
+  }
 });

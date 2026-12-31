@@ -8,7 +8,7 @@ With `AUDIT_URL` and `AUDIT_API_KEY` set, every write and every download is forw
 | `atc-backup.backup.download` | backup | `source` |
 | `atc-backup.backup.verify` | backup | `checksumOk`, `integrity` |
 | `atc-backup.backup.drill` | backup | `ok` |
-| `atc-backup.backup.restore` | backup | `live`, `target`, `safetyBackupId`; `from: "media"` and `force: true` when set |
+| `atc-backup.backup.restore` | backup | `live`, `target`, `safetyBackupId`; `damagedCopy` when the live file was too damaged for one; `from: "media"` and `force: true` when set |
 | `atc-backup.backup.delete` | backup | `source` |
 | `atc-backup.backup.copy` | backup | `source`, `status` (the copy state after the attempt) |
 | `atc-backup.copies.reconcile` | `copies` / `atc-media` | `requeued`, `adopted`, `orphans` (counts); `orphansDeleted` (file ids) when some were |
